@@ -74,7 +74,7 @@ AppKit delivers Touch Bar touches as `NSTouch` (`.direct`) to the view under the
 
 ## Every undocumented call the host depends on
 
-The host needs these six. All are looked up at run time, so a missing one fails silently (the bar doesn't show) rather than crashing.
+LyricsBar uses the first six; GoobBar uses all seven. All are looked up at run time, so a missing one fails silently (the bar doesn't show) rather than crashing.
 
 | Call | Where | What it does | Without it |
 | --- | --- | --- | --- |
@@ -82,6 +82,7 @@ The host needs these six. All are looked up at run time, so a missing one fails 
 | `+[NSTouchBar minimizeSystemModalTouchBar:]` (older: `minimizeSystemModalFunctionBar:`) | AppKit | Folds the bar into its tray item, so macOS shows the app's own bar and the Control Strip again. | Can't hand the bar back except by quitting. |
 | `+[NSTouchBar dismissSystemModalTouchBar:]` (older: `…FunctionBar:`) | AppKit | Removes the bar altogether (fallback for minimise; also for quitting cleanly). | Same. |
 | `+[NSTouchBarItem addSystemTrayItem:]` | AppKit | Registers an item for the Control Strip (the ♪ that brings the bar back). | No way back from the regular bar except the menu bar. |
+| `+[NSTouchBarItem removeSystemTrayItem:]` | AppKit | Unregisters the tray item. LyricsBar never calls it; GoobBar does when it quits, so its item doesn't linger in the Control Strip. | A dead item may stay in the Control Strip until logout (not observed; GoobBar just calls it). |
 | `DFRElementSetControlStripPresenceForIdentifier(NSString *, BOOL)` | `DFRFoundation.framework` (C function, `dlsym`) | Shows or hides a registered tray item in the Control Strip. | The ♪ isn't visible. |
 | `DFRSystemModalShowsCloseBoxWhenFrontMost(BOOL)` | `DFRFoundation.framework` | Whether a system modal bar has a ✕ at its left edge. | A ✕ eats ~20 pt and dismisses the bar when touched. |
 

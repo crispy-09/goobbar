@@ -1,0 +1,675 @@
+// Render.swift: draws a plugin's region from its description (docs/plugin-protocol.md, "Describing what to show")
+// and turns touches into the protocol's gesture events. The Touch Bar rules from LyricsBar apply throughout:
+// nothing that moves every frame marks a view for layout (layers are moved with actions off), colours are baked
+// into symbols, and hold timers run in the .common run loop mode so they fire while a touch is tracked.
+import AppKit
+
+// MARK: - Helpers
+
+func fmtTime(_ t: Double) -> String {
+    let s = max(0, Int(t.rounded(.down)))
+    return String(format: "%d:%02d", s / 60, s % 60)
+}
+
+func bakedSymbol(_ name: String, _ size: CGFloat, _ color: NSColor = .white, weight: NSFont.Weight = .semibold) -> NSImage? {
+    let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: size, weight: weight).applying(.init(paletteColors: [color])))
+    img?.isTemplate = false
+    return img
+}
+
+extension NSColor {
+    convenience init?(hex: String?) {
+        guard var h = hex?.trimmingCharacters(in: .whitespaces), h.hasPrefix("#") else { return nil }
+        h.removeFirst()
+        guard h.count == 6, let v = UInt32(h, radix: 16) else { return nil }
+        self.init(srgbRed: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255, alpha: 1)
+    }
+}
+
+/// A clock as the protocol (and the media source contract) defines it.
+struct Clock {
+    var position: Double, at: Double, rate: Double, duration: Double?, offset: Double
+    init?(_ j: JSON?) {
+        guard let j, let p = j.num("position") else { return nil }
+        position = p
+        at = min(j.num("positionAt") ?? nowMs(), nowMs())      // a time in the future is taken as now
+        rate = j.num("rate") ?? 0
+        duration = j.num("duration")
+        offset = j.num("offset") ?? 0
+    }
+    var moving: Bool { rate != 0 }
+    /// Without the offset (seek bars, times).
+    var now: Double {
+        var p = position + (nowMs() - at) / 1000 * rate
+        if let d = duration { p = min(p, d) }
+        return max(0, p)
+    }
+    /// With the offset (word lighting follows the sound).
+    var heard: Double { max(0, now + offset) }
+    var fraction: Double { guard let d = duration, d > 0 else { return 0 }; return now / d }
+}
+
+// MARK: - Items
+
+class ItemView: NSView {
+    let id: String
+    var kind: String
+    var spec: JSON = [:]
+    /// Sends a protocol event to the plugin.
+    var emit: (JSON) -> Void = { _ in }
+    var gestures: Set<String> { Set((spec.list("gestures") as? [String]) ?? []) }
+
+    init(id: String, kind: String) {
+        self.id = id; self.kind = kind
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Takes a new description (`old` is the previous one, for transitions).
+    func apply(_ spec: JSON, old: JSON) {
+        self.spec = spec
+        allowedTouchTypes = touchable ? [.direct] : []
+        alphaValue = CGFloat(spec.num("alpha") ?? 1)
+    }
+    var touchable: Bool { !gestures.isEmpty }
+    /// Width for `"width": "fit"`.
+    func fitWidth() -> CGFloat { 0 }
+    /// Something here moves with a clock: called 20 times a second while one is running.
+    var hasRunningClock: Bool { false }
+    func tick() {}
+    override func layout() { super.layout(); place() }
+    override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); place() }
+    func place() {}
+
+    // gestures: tap, hold, drag, raw (the same thresholds as LyricsBar)
+    private var startX: CGFloat?
+    private var startTime = Date()
+    private var held = false, dragging = false
+    private var holdTimer: Timer?
+
+    func send(_ kind: String, dx: CGFloat? = nil) {
+        var m: JSON = ["type": "gesture", "item": id, "kind": kind]
+        if let dx { m["dx"] = Double(dx) }
+        emit(m)
+    }
+    func raw(_ phase: String, _ x: CGFloat) {
+        guard gestures.contains("raw") else { return }
+        emit(["type": "touch", "item": id, "phase": phase, "x": Double(x), "at": nowMs()])
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        guard let t = event.touches(matching: .began, in: self).first else { return }
+        let x = t.location(in: self).x
+        startX = x; startTime = Date(); held = false; dragging = false
+        raw("began", x)
+        touchDown()
+        holdTimer?.invalidate()
+        guard gestures.contains("hold") else { return }
+        let h = Timer(timeInterval: 0.5, repeats: false) { [weak self] _ in
+            guard let self, self.startX != nil, !self.dragging else { return }
+            self.held = true
+            self.send("hold")
+        }
+        RunLoop.main.add(h, forMode: .common)
+        holdTimer = h
+    }
+    override func touchesMoved(with event: NSEvent) {
+        guard let s = startX, let t = event.touches(matching: .moved, in: self).first else { return }
+        let x = t.location(in: self).x
+        raw("moved", x)
+        guard !held else { return }
+        let dx = x - s
+        if !dragging && abs(dx) > 10 {
+            dragging = true; holdTimer?.invalidate()
+            if gestures.contains("drag") { send("dragBegan"); dragBegan() }
+        }
+        if dragging && gestures.contains("drag") { send("drag", dx: dx); dragMoved(dx) }
+    }
+    override func touchesEnded(with event: NSEvent) {
+        holdTimer?.invalidate()
+        guard let s = startX else { return }
+        startX = nil
+        let x = event.touches(matching: .ended, in: self).first?.location(in: self).x ?? s
+        raw("ended", x)
+        touchUp(inside: abs(x - s) < 10 || bounds.contains(NSPoint(x: x, y: bounds.midY)))
+        if held { return }
+        if dragging {
+            dragging = false
+            if gestures.contains("drag") { send("dragEnded", dx: x - s); dragEnded() }
+            return
+        }
+        if abs(x - s) < 10 && Date().timeIntervalSince(startTime) < 0.5 { tapped() }
+    }
+    override func touchesCancelled(with event: NSEvent) {
+        holdTimer?.invalidate()
+        guard let s = startX else { return }
+        startX = nil
+        raw("cancelled", s)
+        touchUp(inside: false)
+        if dragging { dragging = false; if gestures.contains("drag") { send("dragCancelled"); dragEnded() } }
+    }
+    func touchDown() {}
+    func touchUp(inside: Bool) {}
+    func tapped() { if gestures.contains("tap") { send("tap") } }
+    func dragBegan() {}
+    func dragMoved(_ dx: CGFloat) {}
+    func dragEnded() {}
+}
+
+final class SpacerItem: ItemView {}
+
+final class TextItem: ItemView {
+    let label = PassLabel(labelWithString: "")
+    private var lit = -1
+    private var restX: CGFloat = 0
+
+    final class PassLabel: NSTextField {
+        override func hitTest(_ p: NSPoint) -> NSView? { nil }      // touches go to the item
+    }
+
+    override init(id: String, kind: String) {
+        super.init(id: id, kind: kind)
+        label.wantsLayer = true
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.cell?.truncatesLastVisibleLine = true
+        let sh = NSShadow(); sh.shadowColor = NSColor.black.withAlphaComponent(0.55); sh.shadowBlurRadius = 3
+        sh.shadowOffset = .init(width: 0, height: -1)
+        label.shadow = sh
+        addSubview(label)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    var runs: [JSON] {
+        let r = spec.objs("runs")
+        return r.isEmpty ? [["text": spec.str("text") ?? ""]] : r
+    }
+    var plain: String { runs.compactMap { $0.str("text") }.joined() }
+    var clock: Clock? { Clock(spec.obj("clock")) }
+    var timed: Bool { clock != nil && runs.contains { $0.num("t") != nil } }
+
+    override func apply(_ spec: JSON, old: JSON) {
+        let oldText = (old.objs("runs").isEmpty ? [["text": old.str("text") ?? ""]] : old.objs("runs")).compactMap { $0.str("text") }.joined()
+        super.apply(spec, old: old)
+        let changed = oldText != plain
+        if changed, !old.isEmpty {
+            switch spec.str("transition") ?? "none" {
+            case "push":
+                let t = CATransition(); t.type = .push; t.subtype = .fromTop; t.duration = 0.22
+                t.timingFunction = .init(name: .easeOut)
+                label.layer?.add(t, forKey: "text")
+            case "fade":
+                let t = CATransition(); t.type = .fade; t.duration = 0.25
+                label.layer?.add(t, forKey: "text")
+            default: break
+            }
+        }
+        lit = -1
+        draw(force: true)
+        if changed || old.isEmpty { place() }       // the label is as wide as its text
+    }
+
+    private func font(_ weight: String?) -> NSFont {
+        let size = CGFloat(max(11, min(18, spec.num("size") ?? 15)))
+        let w: NSFont.Weight = ["regular": .regular, "medium": .medium, "semibold": .semibold, "bold": .bold][weight ?? spec.str("weight") ?? "semibold"] ?? .semibold
+        return .systemFont(ofSize: size, weight: w)
+    }
+
+    func attributed(litUpTo n: Int?) -> NSAttributedString {
+        let p = NSMutableParagraphStyle()
+        p.alignment = spec.str("align") == "center" ? .center : .left
+        p.lineBreakMode = .byTruncatingTail
+        let dim = CGFloat(spec.num("dimAlpha") ?? 0.4)
+        let a = NSMutableAttributedString()
+        var timedIndex = 0
+        for r in runs {
+            var alpha = CGFloat(r.num("alpha") ?? 1)
+            if let n, r.num("t") != nil {
+                if timedIndex >= n { alpha *= dim }
+                timedIndex += 1
+            }
+            a.append(NSAttributedString(string: r.str("text") ?? "", attributes: [
+                .font: font(r.str("weight")), .foregroundColor: NSColor.white.withAlphaComponent(alpha), .paragraphStyle: p]))
+        }
+        return a
+    }
+
+    /// How many timed runs have been reached.
+    private func litCount() -> Int? {
+        guard timed, let c = clock else { return nil }
+        let pos = c.heard
+        return runs.filter { ($0.num("t") ?? .infinity) <= pos }.count
+    }
+
+    private func draw(force: Bool) {
+        let n = litCount()
+        guard force || n != lit else { return }
+        lit = n ?? -1
+        label.attributedStringValue = attributed(litUpTo: n)
+    }
+
+    override var hasRunningClock: Bool { timed && (clock?.moving ?? false) }
+    override func tick() { draw(force: false) }
+
+    override func fitWidth() -> CGFloat { measure(attributed(litUpTo: nil)) + 2 }
+    /// The width the label needs for this text: its cell's measure (insets and fallback fonts included).
+    private func measure(_ a: NSAttributedString) -> CGFloat {
+        let cell = NSTextFieldCell(textCell: "")
+        cell.attributedStringValue = a
+        cell.lineBreakMode = .byClipping
+        return ceil(cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 100)).width) + 2
+    }
+
+    /// Centred text is centred on the glass (as LyricsBar's lyric is) when it fits there, else as close as it can be
+    /// within the item; left-aligned text starts at the item's edge.
+    override func place() {
+        let h = ceil(label.intrinsicContentSize.height)
+        var x: CGFloat = 0, w = bounds.width
+        if spec.str("align") == "center", let win = window {
+            let textW = min(bounds.width, measure(label.attributedStringValue))
+            let mid = convert(NSPoint(x: win.frame.width / 2, y: 0), from: nil).x
+            x = max(0, min(bounds.width - textW, (mid - textW / 2).rounded()))
+            w = textW
+        }
+        restX = x
+        let f = NSRect(x: x, y: ((bounds.height - h) / 2).rounded(), width: w, height: h)
+        if label.frame != f { label.frame = f }
+    }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); place() }
+
+    // a dragged line follows the finger, and goes back to its place when let go
+    override func dragMoved(_ dx: CGFloat) { label.setFrameOrigin(NSPoint(x: restX + dx, y: label.frame.origin.y)) }
+    override func dragEnded() {
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = 0.2
+            label.animator().setFrameOrigin(NSPoint(x: restX, y: label.frame.origin.y))
+        }
+    }
+}
+
+final class SymbolItem: ItemView {
+    let image = NSImageView()
+    override init(id: String, kind: String) {
+        super.init(id: id, kind: kind)
+        image.imageScaling = .scaleNone
+        addSubview(image)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func apply(_ spec: JSON, old: JSON) {
+        super.apply(spec, old: old)
+        image.image = bakedSymbol(spec.str("name") ?? "questionmark", CGFloat(spec.num("size") ?? 14), NSColor(hex: spec.str("color")) ?? .white)
+        place()
+    }
+    override func fitWidth() -> CGFloat { max(30, (image.image?.size.width ?? 14) + 12) }
+    override func place() { image.frame = bounds }
+}
+
+final class ImageItem: ItemView {
+    let image = NSImageView()
+    var lookup: (String) -> NSImage? = { _ in nil }
+    override init(id: String, kind: String) {
+        super.init(id: id, kind: kind)
+        image.imageScaling = .scaleProportionallyUpOrDown
+        image.wantsLayer = true
+        image.layer?.masksToBounds = true
+        addSubview(image)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    var side: CGFloat { CGFloat(max(8, min(30, spec.num("size") ?? 26))) }
+    override func apply(_ spec: JSON, old: JSON) {
+        super.apply(spec, old: old)
+        let new = spec.str("imageId").flatMap(lookup)
+        if spec.str("imageId") != old.str("imageId") {
+            let t = CATransition(); t.type = .fade; t.duration = 0.3
+            image.layer?.add(t, forKey: "img")
+        }
+        image.image = new
+        image.layer?.cornerRadius = CGFloat(spec.num("corner") ?? 0)
+        place()
+    }
+    override func fitWidth() -> CGFloat { side + 4 }
+    override func place() {
+        let s = side
+        image.frame = NSRect(x: ((bounds.width - s) / 2).rounded(), y: ((bounds.height - s) / 2).rounded(), width: s, height: s)
+    }
+    override func touchDown() { if touchable { image.alphaValue = 0.6 } }
+    override func touchUp(inside: Bool) { image.alphaValue = 1 }
+}
+
+final class ButtonItem: ItemView {
+    let image = NSImageView()
+    let title = NSTextField(labelWithString: "")
+    var enabled: Bool { spec.bool("enabled") ?? true }
+    override init(id: String, kind: String) {
+        super.init(id: id, kind: kind)
+        image.imageScaling = .scaleNone
+        title.alignment = .center
+        addSubview(image); addSubview(title)
+        layer?.cornerRadius = 7
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var touchable: Bool { true }
+    override func apply(_ spec: JSON, old: JSON) {
+        super.apply(spec, old: old)
+        let color = NSColor.white.withAlphaComponent(enabled ? 1 : 0.35)
+        if let s = spec.str("symbol") {
+            image.image = bakedSymbol(s, CGFloat(spec.num("size") ?? 15), color)
+            title.isHidden = true; image.isHidden = false
+        } else {
+            title.attributedStringValue = NSAttributedString(string: spec.str("title") ?? "", attributes: [
+                .font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: color])
+            title.isHidden = false; image.isHidden = true
+        }
+        layer?.backgroundColor = spec.str("style") == "pill" ? NSColor.white.withAlphaComponent(0.14).cgColor : NSColor.clear.cgColor
+        place()
+    }
+    override func fitWidth() -> CGFloat {
+        if spec.str("symbol") != nil { return 44 }
+        return ceil(title.attributedStringValue.size().width) + 24
+    }
+    override func place() {
+        image.frame = bounds
+        let h = ceil(title.intrinsicContentSize.height)
+        title.frame = NSRect(x: 0, y: ((bounds.height - h) / 2).rounded(), width: bounds.width, height: h)
+    }
+    override func touchDown() {
+        guard enabled else { return }
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+    }
+    override func touchUp(inside: Bool) {
+        let rest = spec.str("style") == "pill" ? NSColor.white.withAlphaComponent(0.14).cgColor : NSColor.clear.cgColor
+        NSAnimationContext.runAnimationGroup { _ in layer?.backgroundColor = rest }
+    }
+    override func tapped() {
+        guard enabled else { return }
+        emit(["type": "press", "item": id])
+    }
+}
+
+final class TimeItem: ItemView {
+    let label = NSTextField(labelWithString: "0:00")
+    private var shown = ""
+    override init(id: String, kind: String) {
+        super.init(id: id, kind: kind)
+        label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        label.textColor = NSColor.white.withAlphaComponent(0.85)
+        addSubview(label)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func apply(_ spec: JSON, old: JSON) {
+        super.apply(spec, old: old)
+        label.alignment = spec.str("show") == "remaining" ? .left : .right
+        shown = ""; tick()
+    }
+    override var hasRunningClock: Bool { Clock(spec.obj("clock"))?.moving ?? false }
+    override func tick() {
+        guard let c = Clock(spec.obj("clock")) else { return }
+        let s = spec.str("show") == "remaining" ? "-" + fmtTime((c.duration ?? c.now) - c.now) : fmtTime(c.now)
+        if s != shown { shown = s; label.stringValue = s }
+    }
+    override func fitWidth() -> CGFloat { 42 }
+    override func place() {
+        let h = ceil(label.intrinsicContentSize.height)
+        label.frame = NSRect(x: 0, y: ((bounds.height - h) / 2).rounded(), width: bounds.width, height: h)
+    }
+}
+
+/// `line`: 2 pt along the bottom edge of the region. `bar`: a slim slider in the row (seekable if asked).
+final class ProgressItem: ItemView {
+    let track = CALayer(), fill = CALayer(), knob = CALayer()
+    private var scrubbing: Double?
+    var isLine: Bool { spec.str("style") != "bar" }
+    override init(id: String, kind: String) {
+        super.init(id: id, kind: kind)
+        for l in [track, fill, knob] { layer?.addSublayer(l) }
+        knob.backgroundColor = NSColor.white.cgColor
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var touchable: Bool { !isLine && (spec.bool("seekable") ?? false) }
+    var color: NSColor { NSColor(hex: spec.str("color")) ?? .white }
+    var fraction: Double {
+        if let s = scrubbing { return s }
+        if let c = Clock(spec.obj("clock")) { return c.fraction }
+        return spec.num("value") ?? 0
+    }
+    override func apply(_ spec: JSON, old: JSON) {
+        super.apply(spec, old: old)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if isLine {
+            track.backgroundColor = NSColor.clear.cgColor
+            fill.backgroundColor = color.withAlphaComponent(0.9).cgColor
+            fill.cornerRadius = 1
+            knob.isHidden = true
+        } else {
+            track.backgroundColor = NSColor.white.withAlphaComponent(0.25).cgColor
+            fill.backgroundColor = color.cgColor
+            track.cornerRadius = 1.5; fill.cornerRadius = 1.5
+            knob.isHidden = !touchable
+            knob.cornerRadius = 4
+        }
+        CATransaction.commit()
+        place()
+    }
+    override var hasRunningClock: Bool { Clock(spec.obj("clock"))?.moving ?? false }
+    override func tick() { place() }
+    override func fitWidth() -> CGFloat { isLine ? 0 : 120 }
+    override func place() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        let f = CGFloat(max(0, min(1, fraction)))
+        if isLine {
+            track.frame = bounds
+            fill.frame = CGRect(x: 0, y: 0, width: (bounds.width * f).rounded(), height: bounds.height)
+        } else {
+            let h: CGFloat = 3, y = ((bounds.height - h) / 2).rounded()
+            track.frame = CGRect(x: 0, y: y, width: bounds.width, height: h)
+            fill.frame = CGRect(x: 0, y: y, width: (bounds.width * f).rounded(), height: h)
+            knob.frame = CGRect(x: (bounds.width * f - 4).rounded(), y: ((bounds.height - 8) / 2).rounded(), width: 8, height: 8)
+        }
+        CATransaction.commit()
+    }
+    // seeking
+    private func fractionAt(_ event: NSEvent, _ phase: NSTouch.Phase) -> Double? {
+        guard let t = event.touches(matching: phase, in: self).first, bounds.width > 0 else { return nil }
+        return Double(max(0, min(1, t.location(in: self).x / bounds.width)))
+    }
+    private func seek(_ f: Double, _ phase: String) { emit(["type": "seek", "item": id, "fraction": f, "phase": phase]) }
+    override func touchesBegan(with event: NSEvent) {
+        guard touchable, let f = fractionAt(event, .began) else { return }
+        scrubbing = f; place(); seek(f, "moved")
+    }
+    override func touchesMoved(with event: NSEvent) {
+        guard touchable, scrubbing != nil, let f = fractionAt(event, .moved) else { return }
+        scrubbing = f; place(); seek(f, "moved")
+    }
+    override func touchesEnded(with event: NSEvent) {
+        guard touchable, let s = scrubbing else { return }
+        let f = fractionAt(event, .ended) ?? s
+        seek(f, "ended")
+        // keep showing where the finger left it until the source's new state arrives (or a moment passes)
+        scrubbing = f
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.scrubbing = nil; self?.place() }
+    }
+    override func touchesCancelled(with event: NSEvent) {
+        guard touchable, let s = scrubbing else { return }
+        seek(s, "cancelled"); scrubbing = nil; place()
+    }
+}
+
+final class GroupItem: ItemView {
+    var children: ItemList!
+    override init(id: String, kind: String) {
+        super.init(id: id, kind: kind)
+        layer?.cornerRadius = 8
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func apply(_ spec: JSON, old: JSON) {
+        super.apply(spec, old: old)
+        let pill = spec.str("style") == "pill"
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(pill ? 0.14 : 0).cgColor
+        layer?.borderWidth = pill ? 0.5 : 0
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        children.set(spec.objs("items"))
+    }
+    override var hasRunningClock: Bool { children.views.contains { $0.hasRunningClock } }
+    override func tick() { children.views.forEach { $0.tick() } }
+    override func fitWidth() -> CGFloat { children.fitWidth(gapDefault: 0) + 4 }
+    override func place() { children.layoutRow(in: bounds.insetBy(dx: 2, dy: 0), gapDefault: 0) }
+}
+
+// MARK: - A row of items, matched by id
+
+final class ItemList {
+    weak var container: NSView?
+    var views: [ItemView] = []
+    var specs: [String: JSON] = [:]
+    let emit: (JSON) -> Void
+    let images: (String) -> NSImage?
+    /// The `line` progress items, laid out along the bottom edge instead of in the row.
+    var lines: [ProgressItem] { views.compactMap { $0 as? ProgressItem }.filter(\.isLine) }
+
+    init(container: NSView, emit: @escaping (JSON) -> Void, images: @escaping (String) -> NSImage?) {
+        self.container = container; self.emit = emit; self.images = images
+    }
+
+    static func make(_ kind: String, _ id: String) -> ItemView {
+        switch kind {
+        case "text": return TextItem(id: id, kind: kind)
+        case "symbol": return SymbolItem(id: id, kind: kind)
+        case "image": return ImageItem(id: id, kind: kind)
+        case "button": return ButtonItem(id: id, kind: kind)
+        case "time": return TimeItem(id: id, kind: kind)
+        case "progress": return ProgressItem(id: id, kind: kind)
+        case "group": return GroupItem(id: id, kind: kind)
+        default: return SpacerItem(id: id, kind: kind)        // spacer, and kinds this host doesn't know
+        }
+    }
+
+    /// Replaces the row (`render`). Items with the same id and kind are kept and updated.
+    func set(_ list: [JSON]) {
+        guard let container else { return }
+        var old: [String: ItemView] = [:]
+        for v in views { old[v.id] = v }
+        var next: [ItemView] = []
+        var seen = Set<String>()
+        for (i, s) in list.prefix(64).enumerated() {
+            let kind = s.str("kind") ?? "spacer"
+            var id = s.str("id") ?? "#\(i)"
+            if seen.contains(id) { id += "#\(i)" }
+            seen.insert(id)
+            let v: ItemView
+            var prev: JSON = [:]
+            if let o = old[id], o.kind == kind { v = o; prev = specs[id] ?? [:]; old[id] = nil }
+            else {
+                v = ItemList.make(kind, id)
+                v.emit = emit
+                if let img = v as? ImageItem { img.lookup = images }
+                if let g = v as? GroupItem { g.children = ItemList(container: g, emit: emit, images: images) }
+                container.addSubview(v)
+            }
+            specs[id] = s
+            v.isHidden = s.bool("hidden") ?? false
+            v.apply(s, old: prev)
+            next.append(v)
+        }
+        for v in old.values { v.removeFromSuperview(); specs[v.id] = nil }
+        views = next
+    }
+
+    /// Changes fields of items already there (`update`). Returns whether something was found.
+    @discardableResult
+    func update(_ patch: JSON) -> Bool {
+        guard let id = patch.str("id") else { return false }
+        for v in views {
+            if v.id == id, var s = specs[id] {
+                let old = s
+                for (k, val) in patch where k != "id" && k != "kind" { s[k] = val }
+                specs[id] = s
+                v.isHidden = s.bool("hidden") ?? false
+                v.apply(s, old: old)
+                return true
+            }
+            if let g = v as? GroupItem, g.children.update(patch) { return true }
+        }
+        return false
+    }
+
+    private func gap(_ s: JSON, first: Bool, _ def: CGFloat) -> CGFloat { first ? 0 : CGFloat(s.num("gap") ?? Double(def)) }
+
+    func fitWidth(gapDefault: CGFloat) -> CGFloat {
+        var w: CGFloat = 0, first = true
+        let ls = lines
+        for v in views where !v.isHidden && !ls.contains(where: { $0 === v }) {
+            w += gap(v.spec, first: first, gapDefault)
+            if let n = v.spec.num("width") { w += CGFloat(n) } else if v.spec.str("width") != "flex" { w += v.fitWidth() }
+            first = false
+        }
+        return w
+    }
+
+    /// Frames for the row, left to right: fixed widths, then fitting ones, then flexible ones share the rest.
+    func layoutRow(in r: NSRect, gapDefault: CGFloat) {
+        let ls = lines
+        let row = views.filter { v in !v.isHidden && !ls.contains(where: { $0 === v }) }
+        var widths: [CGFloat] = []
+        var used: CGFloat = 0, flex = 0
+        for (i, v) in row.enumerated() {
+            used += gap(v.spec, first: i == 0, gapDefault)
+            if let n = v.spec.num("width") { widths.append(CGFloat(n)); used += CGFloat(n) }
+            else if v.spec.str("width") == "flex" { widths.append(-1); flex += 1 }
+            else { let w = min(v.fitWidth(), r.width); widths.append(w); used += w }
+        }
+        let share = flex > 0 ? max(0, (r.width - used) / CGFloat(flex)) : 0
+        var x = r.minX
+        for (i, v) in row.enumerated() {
+            x += gap(v.spec, first: i == 0, gapDefault)
+            let w = widths[i] < 0 ? share : widths[i]
+            let f = NSRect(x: x.rounded(), y: r.minY, width: max(0, min(w, r.maxX - x)).rounded(), height: r.height)
+            if v.frame != f { v.frame = f }
+            x += w
+        }
+        for l in lines where !l.isHidden {
+            let f = NSRect(x: r.minX, y: 0, width: r.width, height: 2)
+            if l.frame != f { l.frame = f }
+        }
+    }
+}
+
+// MARK: - A plugin's region
+
+final class RegionView: NSView {
+    var list: ItemList!
+    private var clockTimer: Timer?
+
+    init(emit: @escaping (JSON) -> Void, images: @escaping (String) -> NSImage?) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        list = ItemList(container: self, emit: emit, images: images)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func render(_ items: [JSON]) { list.set(items); relayout(); clocks() }
+    func update(_ patches: [JSON]) { for p in patches { list.update(p) }; relayout(); clocks() }
+
+    /// Lays the row out now. Only called for a new description or a new size, never from a clock.
+    func relayout() { list.layoutRow(in: bounds, gapDefault: 8) }
+    override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); relayout() }
+
+    /// Runs the clock-driven items 20 times a second while one of them moves; stops when none does.
+    private func clocks() {
+        let running = list.views.contains { !$0.isHidden && $0.hasRunningClock }
+        if running, clockTimer == nil {
+            let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                for v in self.list.views where !v.isHidden { v.tick() }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            clockTimer = t
+        } else if !running {
+            clockTimer?.invalidate(); clockTimer = nil
+        }
+    }
+
+    func stop() { clockTimer?.invalidate(); clockTimer = nil }
+}

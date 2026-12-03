@@ -1,0 +1,94 @@
+// Debug.swift: testing without a finger, the way LyricsBar does it. Write a command to
+// ~/Library/Application Support/GoobBar/debug.cmd, then `pkill -HUP -x GoobBar`; output goes to debug.out there.
+// Nothing here appears in the UI.
+//
+//   tap <plugin> <item>          a tap (or a button press) on an item, as if touched
+//   hold <plugin> <item>         a hold
+//   drag <plugin> <item> <dx>    a drag by dx points, then release
+//   seek <plugin> <item> <f>     a seek bar let go at fraction f
+//   dump                         the regions, their frames and items, to debug.out
+//   toast <text>                 a toast
+//
+// <plugin> is a plugin id, or `media` for dev.goob.bar.media.
+import AppKit
+
+enum DebugHooks {
+    static let cmd = ConfigStore.dir.appendingPathComponent("debug.cmd").path
+    static let out = ConfigStore.dir.appendingPathComponent("debug.out").path
+    static var source: DispatchSourceSignal?
+    static weak var bar: BarView?
+
+    static func install(_ bar: BarView) {
+        self.bar = bar
+        signal(SIGHUP, SIG_IGN)
+        let s = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
+        s.setEventHandler { run() }
+        s.resume(); source = s
+    }
+
+    static func write(_ s: String) { try? s.write(toFile: out, atomically: true, encoding: .utf8) }
+
+    static func find(_ plugin: String, _ item: String) -> ItemView? {
+        let pid = plugin == "media" ? "dev.goob.bar.media" : plugin
+        guard let sess = PluginHost.shared.sessions.first(where: { $0.pluginId == pid }) else { return nil }
+        func search(_ l: ItemList) -> ItemView? {
+            for v in l.views {
+                if v.id == item { return v }
+                if let g = v as? GroupItem, let f = search(g.children) { return f }
+            }
+            return nil
+        }
+        return search(sess.view.list)
+    }
+
+    static func run() {
+        guard let c = try? String(contentsOfFile: cmd, encoding: .utf8) else { return }
+        let w = c.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 3).map(String.init)
+        guard let verb = w.first else { return }
+        switch verb {
+        case "tap", "hold", "drag", "seek":
+            guard w.count >= 3, let v = find(w[1], w[2]) else { write("no such item"); return }
+            switch verb {
+            case "tap": if v is ButtonItem { v.tapped() } else { v.send("tap") }
+            case "hold": v.send("hold")
+            case "drag":
+                let dx = CGFloat(Double(w.count > 3 ? w[3] : "0") ?? 0)
+                v.send("dragBegan"); v.dragBegan()
+                for k in 1...10 { let d = dx * CGFloat(k) / 10
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.03 * Double(k)) { v.send("drag", dx: d); v.dragMoved(d) } }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { v.send("dragEnded", dx: dx); v.dragEnded() }
+            default:
+                let f = Double(w.count > 3 ? w[3] : "0") ?? 0
+                v.emit(["type": "seek", "item": v.id, "fraction": f, "phase": "ended"])
+            }
+            write("ok")
+        case "toast": bar?.toast(w.dropFirst().joined(separator: " "), symbol: nil, seconds: 3); write("ok")
+        case "dump": write(dump())
+        default: write("unknown command")
+        }
+    }
+
+    static func dump() -> String {
+        var s = "presented content=\(bar?.content.frame ?? .zero) window=\(bar?.window?.frame ?? .zero)\n"
+        for sess in PluginHost.shared.sessions {
+            s += "\(sess.pluginId) \(sess.greeted ? "greeted" : "-") region=\(sess.region.map { "\($0)" } ?? "none") frame=\(sess.view.frame) hidden=\(sess.view.isHidden) topics=\(sess.topics.sorted())\n"
+            func items(_ l: ItemList, _ indent: String) {
+                for v in l.views {
+                    var line = "\(indent)\(v.kind) \(v.id) frame=\(v.frame) hidden=\(v.isHidden)"
+                    if let t = v as? TextItem { line += " text=\"\(t.label.stringValue)\"" }
+                    if let t = v as? TimeItem { line += " time=\(t.label.stringValue)" }
+                    if let p = v as? ProgressItem { line += String(format: " fraction=%.3f", p.fraction) }
+                    if let i = v as? ImageItem { line += " image=\(i.image.image != nil)" }
+                    s += line + "\n"
+                    if let g = v as? GroupItem { items(g.children, indent + "  ") }
+                }
+            }
+            items(sess.view.list, "  ")
+        }
+        for l in MediaBridge.shared.links.values {
+            s += "source \(l.id) welcomed=\(l.welcomed) caps=\(l.capabilities) last=\(l.last.keys.sorted())\n"
+        }
+        s += "problems=\(MediaBridge.shared.problems) refused=\(PluginHost.shared.refused.keys.sorted())\n"
+        return s
+    }
+}

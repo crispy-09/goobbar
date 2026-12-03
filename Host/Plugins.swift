@@ -190,6 +190,8 @@ final class PluginHost {
         if let fd = UnixSocket.connect(Self.socketPath) { close(fd); return false }
         guard let s = UnixSocket.listen(Self.socketPath) else { return false }
         listener = s
+        configChanged()
+        NotificationCenter.default.addObserver(forName: ConfigStore.changed, object: nil, queue: .main) { [weak self] _ in self?.configChanged() }
         UnixSocket.acceptLoop(s) { [weak self] fd in self?.accepted(fd) }
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.checkAlive() }
         return true
@@ -202,12 +204,17 @@ final class PluginHost {
         sessions.forEach { $0.conn.send(["type": "bye"]); $0.conn.hangUp() }
     }
 
+    /// The approved third-party requirements, copied on the main thread for the accepting thread to read.
+    private let approvedLock = NSLock()
+    private var approvedCopy: [String: String] = [:]
+    func configChanged() { approvedLock.lock(); approvedCopy = cfg.approved; approvedLock.unlock() }
+
     /// Runs on the accepting thread: the checks come before a single message is read.
     private func accepted(_ fd: Int32) {
         guard Trust.sameUser(fd) else { close(fd); return }
-        let approved = Array(cfg.approved.values)
-        if let who = Trust.peer(of: fd, among: firstPartyPlugins, approved: approved) {
-            let first = firstPartyPlugins.contains(who.identifier) && cfg.approved[who.identifier] == nil
+        approvedLock.lock(); let approvedById = approvedCopy; approvedLock.unlock()
+        if let who = Trust.peer(of: fd, among: firstPartyPlugins, approved: Array(approvedById.values)) {
+            let first = firstPartyPlugins.contains(who.identifier) && approvedById[who.identifier] == nil
             let conn = LineConnection(fd: fd)
             DispatchQueue.main.async { self.open(conn, who, firstParty: first) }
             return

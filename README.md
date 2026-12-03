@@ -18,7 +18,19 @@ The code is in `the legacy LyricsBar checkout/Sources` (the build in use; `the l
 
 - **Host:** a small Mac app that keeps the bar up, lays out the plugins the user has chosen, routes touches to them, and offers a settings window (GoobKit) to pick and arrange plugins.
 - **Plugin SDK:** what a plugin can do: say what it wants to show (text, symbols, a progress line, buttons, a custom-drawn region), receive touches, ask for attention (a toast), and declare its size and priority. Versioned, documented, with an example plugin.
-- **First plugins:** the lyrics/now-playing bar (which moves to GoobMusic's repo once that exists), the visualiser (the test of the fast drawing path), and GoobLink's phone notifications and transfer progress.
+- **First plugins:** a general **media plugin** (below), the visualiser (the test of the fast drawing path), and GoobLink's phone notifications and transfer progress.
+
+## The media plugin and its sources
+
+One plugin shows now playing and rolls the lyrics, for whichever player the user has chosen; the players themselves are **media sources** that feed it (the contract is described in the root README). GoobMusic is a source, Spotify is a source, "whatever else plays on this Mac" is a source. This was the user's idea and it is the right shape:
+
+- The hard parts are written once: lyric rolling and word timing, layout on the bar, the controls, and the rule for which source is shown when several are playing (today the most intricate code in LyricsBar).
+- A new player needs only a small source, not a bar plugin of its own.
+- A source may bring its own lyrics; when it doesn't, the media plugin looks them up from the song's name, as `lyricsd.py` does today.
+
+What it asks of the SDK: plugins don't talk to each other directly. The **host carries named topics** (for instance "media"), sources publish to a topic, and a plugin subscribes to it. That keeps one place where the user can see and switch off who feeds what, and a source that misbehaves can be dropped by the host like any plugin. Commands (play, pause, seek) travel back the same way to the source that is shown.
+
+Things to get right: which source wins when two play at once (the user's choice first, then "music before browsers" as today); a source disappearing mid-song; and lyric timing for sources whose position arrives late or without seek notices (LyricsBar's `seek.json` and `clock.json` tricks exist for exactly this).
 
 ## Plugin model (decided)
 
@@ -34,13 +46,14 @@ Trust still needs designing: today's channel only admits apps signed by the same
 
 1. Read LyricsBar's bar code and write down the seam: which parts are host, which are content.
 2. Define the plugin protocol (messages, sizes, touch events) and write it up.
-3. Build the host with one plugin: today's lyrics bar, behaviour unchanged, running as a separate program.
+3. Build the host with the media plugin and one source (the system's Now Playing, which is what LyricsBar's bar follows today), behaviour unchanged, each running as a separate program.
 4. Run it in place of LyricsBar's bar for a few days of normal use before anything else is moved.
 
 ## Open questions
 
 - **Plugin trust:** how the user approves a plugin, and what an approved one may do.
-- **Lyrics for other apps' music:** LyricsBar shows lyrics for whatever plays on the Mac (browsers, other players). GoobMusic's plugin will cover GoobMusic itself. Is following other players dropped, or does it become a plugin of its own?
+- **Who owns the media plugin:** shipped with GoobBar as a first-party plugin (recommended: it is the bar's main use and not tied to one player), or in GoobMusic's repo.
+- **The "whatever else plays" source:** it carries LyricsBar's compatibility settings for browsers and other players. Built alongside the media plugin, or later?
 - **Layout:** how plugins share 1,000 points of width: fixed zones, priorities, or one plugin at a time with the others as toasts?
 - **Private APIs:** the host depends on undocumented Touch Bar calls. Note which, and what breaks on a macOS update.
 - **Name and bundle id**, and whether LyricsBar keeps running alongside during the move.

@@ -74,7 +74,7 @@ AppKit delivers Touch Bar touches as `NSTouch` (`.direct`) to the view under the
 
 ## Every undocumented call the host depends on
 
-LyricsBar uses the first six; GoobBar uses all seven. All are looked up at run time, so a missing one fails silently (the bar doesn't show) rather than crashing.
+LyricsBar uses all but `removeSystemTrayItem:`; GoobBar uses all seven. All are looked up at run time, so a missing one fails silently (the bar doesn't show) rather than crashing.
 
 | Call | Where | What it does | Without it |
 | --- | --- | --- | --- |

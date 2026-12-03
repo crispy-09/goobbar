@@ -30,6 +30,8 @@ One plugin shows now playing and rolls the lyrics, for whichever player the user
 
 What it asks of the SDK: plugins don't talk to each other directly. The **host carries named topics** (for instance "media"), sources publish to a topic, and a plugin subscribes to it. That keeps one place where the user can see and switch off who feeds what, and a source that misbehaves can be dropped by the host like any plugin. Commands (play, pause, seek) travel back the same way to the source that is shown.
 
+Decided: the media plugin **ships with GoobBar** as a first-party plugin; the contract it speaks is defined in **GoobKit**; and the Spotify and "whatever else plays" sources come **last**, after the rest of the ecosystem works and is polished.
+
 Things to get right: which source wins when two play at once (the user's choice first, then "music before browsers" as today); a source disappearing mid-song; and lyric timing for sources whose position arrives late or without seek notices (LyricsBar's `seek.json` and `clock.json` tricks exist for exactly this).
 
 ## Plugin model (decided)
@@ -46,14 +48,12 @@ Trust still needs designing: today's channel only admits apps signed by the same
 
 1. Read LyricsBar's bar code and write down the seam: which parts are host, which are content.
 2. Define the plugin protocol (messages, sizes, touch events) and write it up.
-3. Build the host with the media plugin and one source (the system's Now Playing, which is what LyricsBar's bar follows today), behaviour unchanged, each running as a separate program.
-4. Run it in place of LyricsBar's bar for a few days of normal use before anything else is moved.
+3. Build the host with the media plugin and a **test source** that plays back fixed data (a song, a position that advances, lyrics), each running as a separate program. GoobMusic doesn't exist yet at this point and the real sources for other players come last, so the bar is developed against the test source.
+4. LyricsBar stays the user's daily Touch Bar until GoobMusic can feed GoobBar; only then is GoobBar tried in its place.
 
 ## Open questions
 
 - **Plugin trust:** how the user approves a plugin, and what an approved one may do.
-- **Who owns the media plugin:** shipped with GoobBar as a first-party plugin (recommended: it is the bar's main use and not tied to one player), or in GoobMusic's repo.
-- **The "whatever else plays" source:** it carries LyricsBar's compatibility settings for browsers and other players. Built alongside the media plugin, or later?
 - **Layout:** how plugins share 1,000 points of width: fixed zones, priorities, or one plugin at a time with the others as toasts?
 - **Private APIs:** the host depends on undocumented Touch Bar calls. Note which, and what breaks on a macOS update.
 - **Name and bundle id**, and whether LyricsBar keeps running alongside during the move.

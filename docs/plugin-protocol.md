@@ -25,7 +25,7 @@ The host stops a plugin it started by closing the connection, then `SIGTERM` aft
 - Socket: `~/Library/Application Support/GoobBar/plugins.sock`, a Unix stream socket, mode `0600`, in a folder of mode `0700`. (Not the media sources' App Group folder: a plugin from another developer can't hold the Goob team's App Group entitlement, and every plugin can reach Application Support.)
 - Messages are UTF-8 JSON, one object per line, at most 1 MiB per line, exactly as in the media source contract: every message has a `type`; a **request** has an `id` and gets a **reply** with `re`; anything else is an **event**. Broken input is handled as there (a line over 1 MiB or that isn't a JSON object with `type` closes the connection; a bad field gets `invalid` if the message has an `id`).
 - Errors use the contract's shape and codes: `{"type": "error", "re": 4, "code": "denied", "message": "…"}` with `unsupported`, `invalid`, `notFound`, `stale`, `denied`, `busy`, `protocol`, `internal`.
-- The host answers every request within 5 s. It drops a plugin that doesn't answer `ping` within 5 s, or that falls more than 256 messages behind on what the host sends it.
+- The host answers every request within 5 s. It pings a plugin it hasn't heard from for 15 s, and drops one that doesn't answer within 5 s (a bundled or installed one is then stopped, with `SIGKILL` if `SIGTERM` doesn't do it, and started again), or that falls more than 256 messages behind on what the host sends it. A plugin therefore answers `ping` with `ok` (the Swift SDK does). Measured: a frozen plugin is replaced about 30 s after it froze.
 - Files are passed with `SCM_RIGHTS` on the fast path only (below).
 
 ## Trust
@@ -160,11 +160,15 @@ Changes some fields of items already there, without sending the rest: `{"type": 
 | `surface` | `pixelWidth`, `pixelHeight` | The fast path, below. |
 | `spacer` | | Empty; usually `"width": "flex"`. |
 
+**Centred text** (`align: "center"`) is centred on the glass, as LyricsBar's lyric is, when it fits there without leaving its item; otherwise it moves just far enough to fit.
+
 **Clocks.** `progress`, `time` and timed `text` runs take a `clock`, the same fields as the media source contract's `state`: `position` (s), `positionAt` (Unix ms), `rate`, `duration`, and optionally `offset` (s, added to the position: a plugin following the sound passes `-outputLatency × rate`). The host computes the current position as the contract says (`position + (now − positionAt)/1000 × rate`, clamped to `0…duration`) and moves these items itself, so a plugin sends nothing while a song plays. A `rate` of 0 stops them.
 
 **Word lighting.** A `text` item with a `clock` and runs that carry `t` (s) lights each run from its `t` on: runs not yet reached are drawn at `dimAlpha` (default 0.4), the rest at full. The host checks 20 times a second and redraws only when a run changes. This is LyricsBar's word lighting, done in the host so that it needs no messages.
 
 **Images.** `{"type": "putImage", "id": 5, "imageId": "cover-1", "mime": "image/jpeg", "data": "<base64>"}` stores a PNG or JPEG of at most 512 KB for this plugin; reply `ok`. The host keeps up to 16 MB per plugin and drops the least recently used beyond that; an item naming an image the host doesn't have draws nothing. An `imageId` is per plugin.
+
+**Not implemented in the host yet:** `takeover`, the `surface` item and the fast path (`createSurface` gets `unsupported`), `raw` touches are sent but untested, and `visible` is sent on hand-back but not when a region is hidden by layout.
 
 ### Limits
 
@@ -186,7 +190,7 @@ Touch Bar touches carry only horizontal movement, so every touch event has x onl
 
 Buttons send `{"type": "press", "item": "play"}` on a tap; a `seekable` progress bar sends `{"type": "seek", "item": "scrub", "fraction": 0.42, "phase": "moved" | "ended" | "cancelled"}`.
 
-All plugins get the same thresholds, which are LyricsBar's. Touch feedback that has to follow the finger exactly (the lyric following a swipe) is drawn by the host: a text item with `gestures: ["drag"]` moves with the finger while dragging and returns to place (or doesn't, if the plugin renders new text first) when released.
+All plugins get the same thresholds, which are LyricsBar's. Touch feedback that has to follow the finger exactly (the lyric following a swipe) is drawn by the host: a text item with `gestures: ["drag"]` moves with the finger while dragging and glides back to its place when released; new text the plugin sends meanwhile arrives with its transition.
 
 ## The fast path
 

@@ -2,58 +2,141 @@
 
 The host for the MacBook Touch Bar: it owns the bar and shows plugins on it, with an SDK so anyone can write one. Users choose which plugins are shown. **Touch Bar only**: there is no version for machines without one.
 
-**Status: not started.** Today this lives inside LyricsBar.
+**Status: first milestone steps 1–3 built and run, but not yet seen on the Touch Bar's glass.** The host, the media plugin and a test source run as three separate programs. They were driven and checked in a development preview window on screen, then run on the real Touch Bar with LyricsBar stopped. The bar was asleep during that run, so the screenshots of it are black (details under "What has been checked"). No real finger has touched it yet. LyricsBar stays the daily Touch Bar (step 4).
 
-## What exists
+Screenshots from the preview window (black background setting, test data):
 
-LyricsBar is one Swift app (built with plain `swiftc`, see its `build.sh`) that is three things at once:
+![The media plugin in the preview window: lyric line with word lighting, artwork, progress line](docs/screenshots/preview-line.png)
 
-- the Touch Bar host (the private-API code that keeps a custom bar up system-wide, the strip of buttons, layout and touch handling),
-- what is shown on it (lyrics, now playing, visualiser, queue, and, from GoobLink, phone notifications and file progress),
-- a music library and player with its own window.
+![The media plugin's controls](docs/screenshots/preview-controls.png)
 
-The code is in `the legacy LyricsBar checkout/Sources` (the build in use; `the legacy LyricsBar checkout` is main). `main.swift` is about 4,100 lines and holds the bar, the built-in player and the app together; `TouchQueue.swift`, `Visualizer.swift`, `Speed.swift` and `Chooser.swift` are bar features; `scripts/lyricsd.py` is the daemon that finds lyrics and follows the player's clock. `AGENTS.md` there documents all of it, including the hard-won Touch Bar details (layout must not be triggered by animation, the bar sleeps after about 75 s without hardware input, touches carry horizontal movement only).
+## What's here
 
-## What GoobBar becomes
+| Path | What it is |
+| --- | --- |
+| [`docs/seam.md`](docs/seam.md) | Step 1: which parts of LyricsBar are host and which are content, and every undocumented call the host depends on. |
+| [`docs/plugin-protocol.md`](docs/plugin-protocol.md) | Step 2: the plugin protocol (socket, trust and grants, space, described content, touches, fast path, topics). |
+| [`docs/contract-feedback.md`](docs/contract-feedback.md) | What building against GoobKit's media source contract showed to be wrong or missing. GoobKit itself is unchanged. |
+| `Host/` | The host, `GoobBar.app` (native Swift, accessory app). |
+| `Plugins/Media/` | The first-party media plugin, a separate program bundled inside the app as `Contents/PlugIns/Media.goobplugin`. |
+| `SDK/Swift/GoobBarPlugin.swift` | The Swift side of the protocol, for plugins written in Swift. Other languages speak the JSON lines directly. |
+| `Shared/` | JSON-lines connections and the signature checks, compiled into every program. |
+| `Tools/TestSource/` | `GoobTestSource`, a media source (GoobKit contract) that plays back fixed data. A development tool, not shipped. |
+| `build.sh` | Builds and signs all three. |
 
-- **Host:** a small Mac app that keeps the bar up, lays out the plugins the user has chosen, routes touches to them, and offers a settings window (GoobKit) to pick and arrange plugins.
-- **Plugin SDK:** what a plugin can do: say what it wants to show (text, symbols, a progress line, buttons, a custom-drawn region), receive touches, ask for attention (a toast), and declare its size and priority. Versioned, documented, with an example plugin.
-- **First plugins:** a general **media plugin** (below), the visualiser (the test of the fast drawing path), and GoobLink's phone notifications and transfer progress.
+## How it fits together
 
-## The media plugin and its sources
+```
+GoobTestSource ──(media source contract, Unix socket in the Goob runtime folder)──▶ GoobBar host
+                                                                                     │  topic "media"
+GoobBar host ◀──(plugin protocol, ~/Library/Application Support/GoobBar/plugins.sock)── media plugin
+```
 
-One plugin shows now playing and rolls the lyrics, for whichever player the user has chosen; the players themselves are **media sources** that feed it (the contract is described in the root README). GoobMusic is a source, Spotify is a source, "whatever else plays on this Mac" is a source. This was the user's idea and it is the right shape:
+- **Host:** keeps a system modal bar up with the private calls listed in `docs/seam.md`, puts its tray item in the Control Strip, draws the background (blurred wallpaper or black), shares the width among plugins, draws what they describe, runs the clocks (progress, times, word lighting) itself, turns touches into gestures, shows toasts, and starts, watches and restarts bundled plugins.
+- **The host is the media source consumer.** It finds sources in the runtime folder, checks their signatures, speaks the contract, and passes their messages unchanged to plugins subscribed to the `media` topic; commands go back the same way. Plugins never talk to sources or to each other.
+- **Media plugin:** follows the source that is playing with the newest `lastActive`; shows the artwork, a title card for 3 s on a song change, then the synced line for the audible position (with word lighting when the source has word timings and isn't coarse), ♪ in instrumental breaks longer than 1.5 s, and the title when there are no synced lyrics. Tap the art or the line for the controls (previous, play/pause, next, times, seek bar), which fold away after 6 s. Swipe the line left for the next song and right for the previous one.
+- **Test source:** three made-up songs (72, 48 and 40 s), a position that advances and moves on to the next song, lyrics with word timings (one line too long for the bar, one in Japanese, an instrumental break, a song with no lyrics), generated artwork, a queue. Silent. Flags: `--paused`, `--latency S`, `--no-words`, `--quiet`.
 
-- The hard parts are written once: lyric rolling and word timing, layout on the bar, the controls, and the rule for which source is shown when several are playing (today the most intricate code in LyricsBar).
-- A new player needs only a small source, not a bar plugin of its own.
-- A source may bring its own lyrics; when it doesn't, the media plugin looks them up from the song's name, as `lyricsd.py` does today.
+## Build and run
 
-What it asks of the SDK: plugins don't talk to each other directly. The **host carries named topics** (for instance "media"), sources publish to a topic, and a plugin subscribes to it. That keeps one place where the user can see and switch off who feeds what, and a source that misbehaves can be dropped by the host like any plugin. Commands (play, pause, seek) travel back the same way to the source that is shown.
+```sh
+GOOBBAR_SIGN_ID="<identity>" ./build.sh       # build/GoobBar.app and build/GoobTestSource
+build/GoobTestSource &                        # a source to show
+build/GoobBar.app/Contents/MacOS/GoobBar      # the host; it starts the media plugin itself
+```
 
-Decided: the media plugin **ships with GoobBar** as a first-party plugin; the contract it speaks is defined in **GoobKit**; and the Spotify and "whatever else plays" sources come **last**, after the rest of the ecosystem works and is polished.
+- **Signing is required for anything to connect.** `GOOBBAR_SIGN_ID` is a code-signing identity (SHA-1 or name) of the Goob team; the build reads the Team ID from it and gives all three programs the App Group entitlement `<TeamID>.dev.goob` (written into `build/`, never into the repo). An ad hoc build runs but admits no plugin and connects to no source, by design. The Apple Development certificate LyricsBar is signed with works (`the legacy LyricsBar data folder/sign-id`).
+- **After a rebuild, restart whatever was running.** A running program whose file was replaced fails the other side's signature check (see `docs/contract-feedback.md`, item 3).
+- `RELEASE=1 ./build.sh` leaves the test source off the host's list of known sources.
+- GoobBar is not installed anywhere and has no launch agent or login item: it runs only when started.
+- **While LyricsBar runs, GoobBar leaves the Touch Bar to it** and its menu bar menu says so, with "Take the Touch Bar" to override. Two system modal bars take the bar from each other on every app switch.
+- Quitting (menu, or `SIGTERM`) takes the bar and the tray item away and stops the bundled plugins.
 
-Things to get right: which source wins when two play at once (the user's choice first, then "music before browsers" as today); a source disappearing mid-song; and lyric timing for sources whose position arrives late or without seek notices (LyricsBar's `seek.json` and `clock.json` tricks exist for exactly this).
+### Testing without a finger, and without the Touch Bar
+
+- `GOOBBAR_PREVIEW=1` shows the bar in a borderless window on screen instead of on the Touch Bar, and never touches the Touch Bar. For development only. Touches can't reach it, so drive it with the hooks below.
+- Debug hooks, as in LyricsBar: write a command to `~/Library/Application Support/GoobBar/debug.cmd`, then `pkill -HUP -x GoobBar`. Output goes to `debug.out` there. `tap <plugin> <item>`, `hold …`, `drag <plugin> <item> <dx>`, `seek <plugin> <item> <fraction>`, `toast <text>`, `dump` (regions, items, frames, sources). `<plugin>` may be `media`. None of this appears in the UI.
+- Touch Bar screenshot: `screencapture -b out.png`. It comes out **black while the bar is asleep** (about 75 s after the last keyboard or trackpad input).
+
+## Settings
+
+**The settings window isn't built.** GoobKit's template is a Wails app (Go and Svelte) with its own packaging. Using it for GoobBar means a second process that talks to the host, which isn't quick, so it waits. Until then:
+
+- The menu bar item (a "g" in a circle) has: use the regular Touch Bar / show GoobBar, **Plugins** (a switch per plugin, and "Other plugins" to allow refused third-party ones), **Music Sources** (a switch per source found, with the reason when one can't connect), **Background** (blurred wallpaper or black), Quit.
+- Everything else is in `~/Library/Application Support/GoobBar/config.json`: plugin order, grants switched off per plugin, approved third-party plugins, whether the menu bar item shows.
+- Switches the media plugin should have and doesn't yet: word lighting, the title card, which source to prefer, what a tap on the line does.
+
+## What has been checked
+
+On macOS 27.2.1, Apple Silicon, all three programs signed with an Apple Development certificate:
+
+- **The private calls exist** (probe): every `…TouchBar:` selector, `addSystemTrayItem:`/`removeSystemTrayItem:` and both DFRFoundation functions; the older `…FunctionBar:` names are gone.
+- **On the real Touch Bar** (LyricsBar stopped for about 20 s while nothing played, then started again): the host presented its bar. Its view was hosted in the system modal window, 1004 × 30 pt (as LyricsBar's notes say), with the media plugin's region laid out at 988 pt. **Not seen**: the bar was asleep (no input for 25 minutes), so every capture was black. Not checked there: real touches, re-presenting after another app takes the bar, the tray item bringing the bar back, wake from sleep.
+- **In the preview window, driven with the hooks:**
+  - **Drawing:** artwork from the source, the title card, the lyric line centred on the glass, word lighting, the ♪ in a break, a line too long to centre moved aside, a Japanese line, the progress line, the controls with live times and seek bar, a toast in place of the line.
+  - **Commands:** pause (the clocks stop), seek, play, swipe left (next song, title card, its lyrics), swipe right (restart when more than 3 s in).
+- **Trust and stability:**
+  - **Every connection is checked:** host and source check each other, and plugin and host check each other.
+  - **Refused, with the reasons shown:**
+    - an ad hoc plugin claiming the media plugin's identifier (not listed for approval, since it poses as a first-party plugin);
+    - a plugin of the same team that isn't on the list (listed under "Other plugins"; it received the "waiting for you to allow" reply);
+    - a program of the same team posing as the test source.
+  - **Recovery:**
+    - A killed plugin was restarted in about 1 s.
+    - A frozen plugin (`SIGSTOP`) was killed and replaced after about 30 s.
+    - A source that quit removed its files, and the region went empty; when it came back the host reconnected by itself.
+- **Load while playing:** host about 1.4 % CPU, media plugin 0.3 %, test source under 0.1 %.
+
+**Not checked:**
+
+- Anything with a finger.
+- The look on the glass.
+- Approving a third-party plugin from the menu (only the refusal and the listing were checked).
+- The plugin order and hiding by priority with more than one plugin: there is only one plugin.
+- The menu bar menu by hand.
+- Sleep and wake.
+
+## Quirks and limits
+
+- **No settings window**, see above.
+- **The fast path and `takeover` aren't implemented in the host**; they come with the visualiser. The fast path is designed as shared memory passed with `SCM_RIGHTS`, not IOSurface, because a Unix socket can't carry the Mach port an IOSurface needs (`docs/plugin-protocol.md`).
+- **A frozen plugin takes about 30 s to be replaced** (15 s quiet before the host pings, 5 s for the answer, then the stop and restart). Its region keeps its last picture meanwhile.
+- **Ad hoc builds connect to nothing**, and a program rebuilt while running is refused until restarted.
+- **The bar can't be kept awake or woken by an app**; screenshots of a sleeping bar are black.
+- Sources are found by rescanning the runtime folder every 2 s, so a new source appears within about 2 s.
+
+## Decided in this milestone (to confirm)
+
+- **The host is the media consumer** and carries the contract's messages on the `media` topic; the media plugin is written against the contract's messages but never connects to a source itself.
+- **Clocks run in the host.** Progress, times and word lighting move without messages; a plugin sends a new description only when the line changes.
+- **Plugin socket in Application Support, not the App Group folder**, so third-party plugins (which can't hold the Goob team's App Group entitlement) can reach it.
+- **Width sharing:** the user's order, `min` for everyone, lowest priority hidden first, then towards `ideal` by priority, then `max` equally. Toasts take the widest region's place for a few seconds.
+- **Grants** for what a plugin may do (`region`, `toast`, `takeover`, `topic:<name>`, `topic:<name>:command`, `surface`), all on for first-party plugins and only `region` and `surface` for approved third-party ones until the user turns more on.
+- **Identifiers:** host `dev.goob.bar`, media plugin `dev.goob.bar.media`, test source `dev.goob.testsource`.
+- **First-party sources start switched on** (there is no settings window to switch them on in).
+- **GoobBar yields the Touch Bar to LyricsBar while LyricsBar runs.**
 
 ## Plugin model (decided)
 
-Plugins are **separate programs** that connect to the host over a local socket, the way GoobLink already talks to LyricsBar (`PrivateChannel.swift`: a Unix socket where each side checks the other's code signature). The user asked for whichever gives the most freedom while staying stable and fast; this does:
+Plugins are **separate programs** that connect to the host over a local socket, the way GoobLink talks to LyricsBar (`PrivateChannel.swift`: a Unix socket where each side checks the other's code signature). A plugin can be written in any language and shipped by anyone; one that crashes or hangs can't take the bar down; most describe what to show and the host draws it, and a plugin that needs its own graphics at speed (the visualiser) sends frames over shared memory. Trust is designed (`docs/plugin-protocol.md`, "Trust"): first-party plugins by the team's signature, third-party ones approved by the user in settings with their designated requirement recorded, and grants limiting what an approved plugin may do.
 
-- **Freedom:** a plugin can be written in any language and shipped by anyone, on its own schedule.
-- **Stability:** a plugin that crashes or hangs can't take the bar down; the host drops it and carries on.
-- **Speed:** two ways to draw. Most plugins *describe* what to show (text, symbols, a progress line, buttons) and the host draws it. A plugin that needs its own graphics at speed (the visualiser) sends frames over a shared surface (IOSurface), not through messages, so it draws as fast as built-in code would.
+## The media plugin and its sources
 
-Trust still needs designing: today's channel only admits apps signed by the same developer team, which rules out other people's plugins. An SDK for others needs the user to approve each plugin, and limits on what an approved plugin can ask the host to do.
+One plugin shows now playing and rolls the lyrics, for whichever player the user has chosen; the players are **media sources** that feed it (GoobKit's contract). GoobMusic is a source, Spotify is a source, "whatever else plays on this Mac" is a source. The hard parts are written once in the media plugin (lyric rolling, word timing, the controls, which source is shown), a new player needs only a small source, and a source may bring its own lyrics.
+
+Decided: the media plugin **ships with GoobBar**; the contract is defined in **GoobKit**; the Spotify and "whatever else plays" sources come **last** in the whole plan. Until GoobMusic exists, GoobBar is developed against the test source.
+
+Still to get right: which source wins when two play at once (the user's choice first: not in settings yet; then "music before browsers", which needs the `system` source); a source disappearing mid-song (handled: the region goes empty); lyric timing for sources whose position arrives late (the contract's position rules; only exercised with the test source, whose clock is exact).
 
 ## First milestone
 
-1. Read LyricsBar's bar code and write down the seam: which parts are host, which are content.
-2. Define the plugin protocol (messages, sizes, touch events) and write it up.
-3. Build the host with the media plugin and a **test source** that plays back fixed data (a song, a position that advances, lyrics), each running as a separate program. GoobMusic doesn't exist yet at this point and the real sources for other players come last, so the bar is developed against the test source.
+1. ~~Read LyricsBar's bar code and write down the seam~~ (`docs/seam.md`).
+2. ~~Define the plugin protocol~~ (`docs/plugin-protocol.md`).
+3. ~~Build the host with the media plugin and a test source, each a separate program~~. Built and checked as above; **still to do: see it on the Touch Bar and use it with a finger.**
 4. LyricsBar stays the user's daily Touch Bar until GoobMusic can feed GoobBar; only then is GoobBar tried in its place.
 
 ## Open questions
 
-- **Plugin trust:** how the user approves a plugin, and what an approved one may do.
-- **Layout:** how plugins share 1,000 points of width: fixed zones, priorities, or one plugin at a time with the others as toasts?
-- **Private APIs:** the host depends on undocumented Touch Bar calls. Note which, and what breaks on a macOS update.
-- **Name and bundle id**, and whether LyricsBar keeps running alongside during the move.
+- **Name and bundle id:** `dev.goob.bar` (and `dev.goob.bar.media`) are in use now; LyricsBar is `com.crispy.lyricsbar`. Fine to keep?
+- **The settings window:** GoobKit's Wails template as a separate process talking to the host, or a thin native window holding the web view inside the host?
+- **Third-party sources and plugins outside the team** can't hold the App Group entitlement, so they can't reach the media sources' folder (plugins can reach GoobBar's socket). Settled for plugins; for sources it's GoobKit's question.

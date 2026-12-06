@@ -197,7 +197,7 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private let input = CatcherText(frame: NSRect(x: 0, y: 0, width: 400, height: 24))
     private var previousApp: NSRunningApplication?
     private var timer: Timer?
-    /// The catcher was seen to have the keyboard; from then on losing it cancels.
+    /// The catcher was seen to have the keyboard (windowDidBecomeKey); from then on losing it cancels.
     private var keyConfirmed = false
     private var round = 0
 
@@ -281,14 +281,14 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let r = round
         show()
         takeKeyboard()
-        // seen to have the keyboard, or asked for once more; without it nothing could be typed, so it ends
+        // seen to have the keyboard (windowDidBecomeKey, at the moment it does), or asked for once more; without it
+        // nothing could be typed, so it ends. Only a catcher that never had the keyboard asks again: one that had it
+        // and lost it was left by the user, and that cancelled already (windowDidResignKey).
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, self.round == r, self.phase == .typing else { return }
-            if c.isKeyWindow { self.keyConfirmed = true; return }
+            guard let self, self.round == r, self.phase == .typing, !self.keyConfirmed else { return }
             self.takeKeyboard()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let self, self.round == r, self.phase == .typing else { return }
-                if c.isKeyWindow { self.keyConfirmed = true; return }
+                guard let self, self.round == r, self.phase == .typing, !self.keyConfirmed else { return }
                 NSLog("GoobBar: the reply line couldn't take the keyboard")
                 self.finish(nil, reason: "cancelled")
                 PluginHost.shared.bar?.toast("Couldn't take the keyboard", symbol: "keyboard", seconds: 3)
@@ -361,6 +361,9 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)): return true
         default: return false
         }
+    }
+    func windowDidBecomeKey(_ n: Notification) {
+        if phase == .typing { keyConfirmed = true }
     }
     func windowDidResignKey(_ n: Notification) {
         // the user went to another window: what they type next isn't meant for this line

@@ -421,14 +421,14 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
 
         let sources = NSMenu()
         let found = MediaBridge.shared.found
-        for id in Set(found.keys).union(cfg.sourcesOn.filter { found[$0] != nil }).sorted() {
+        for id in found.keys.sorted() {
             let link = MediaBridge.shared.links[id]
             var title = found[id]?.name ?? id
             if let p = MediaBridge.shared.problems[id] { title += " (\(p))" }
             let i = sources.addItem(withTitle: title, action: #selector(toggleSource(_:)), keyEquivalent: "")
             i.target = self; i.representedObject = id
-            i.state = cfg.sourcesOn.contains(id) ? .on : .off
-            if cfg.sourcesOn.contains(id) && !(link?.welcomed ?? false) { i.state = .mixed }
+            i.state = cfg.sourceOn(id) ? .on : .off
+            if cfg.sourceOn(id) && !(link?.welcomed ?? false) { i.state = .mixed }
         }
         if found.isEmpty { sources.addItem(withTitle: "None found", action: nil, keyEquivalent: "").isEnabled = false }
         m.addItem(withTitle: "Music Sources", action: nil, keyEquivalent: "").submenu = sources
@@ -493,8 +493,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
     }
     @objc func toggleSource(_ i: NSMenuItem) {
         guard let id = i.representedObject as? String else { return }
-        if cfg.sourcesOn.contains(id) { ConfigStore.shared.c.sourcesOn.removeAll { $0 == id } }
-        else { ConfigStore.shared.c.sourcesOn.append(id) }
+        ConfigStore.shared.c.sourceChoices[id] = !cfg.sourceOn(id)
     }
     @objc func setBackgroundStyle(_ i: NSMenuItem) {
         guard let k = i.representedObject as? String else { return }

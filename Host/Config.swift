@@ -11,7 +11,11 @@ struct Config: Codable {
     var sourcesOn: [String] = Config.defaultSources
     /// Third-party plugins the user approved: designated requirement (text) by identifier.
     var approved: [String: String] = [:]
-    /// Grants the user turned off, per plugin id (`toast`, `topic:media`, …).
+    /// Third-party plugins the user turned down (by identifier): not listed for approval again.
+    var denied: [String] = []
+    /// Grants the user turned on beyond a plugin's defaults, per plugin id (`toast`, `topic:media`, …).
+    var grantsOn: [String: [String]] = [:]
+    /// Grants the user turned off, per plugin id.
     var grantsOff: [String: [String]] = [:]
     /// "wallpaper" (blurred desktop picture) or "black".
     var background = "wallpaper"
@@ -34,6 +38,8 @@ struct Config: Codable {
         order = (try? c.decode([String].self, forKey: .order)) ?? def.order
         sourcesOn = (try? c.decode([String].self, forKey: .sourcesOn)) ?? def.sourcesOn
         approved = (try? c.decode([String: String].self, forKey: .approved)) ?? def.approved
+        denied = (try? c.decode([String].self, forKey: .denied)) ?? def.denied
+        grantsOn = (try? c.decode([String: [String]].self, forKey: .grantsOn)) ?? def.grantsOn
         grantsOff = (try? c.decode([String: [String]].self, forKey: .grantsOff)) ?? def.grantsOff
         background = (try? c.decode(String.self, forKey: .background)) ?? def.background
         barHidden = (try? c.decode(Bool.self, forKey: .barHidden)) ?? def.barHidden

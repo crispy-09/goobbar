@@ -1,15 +1,30 @@
 // Plugins.swift: the host's side of the plugin protocol: the socket, the trust checks, one session per plugin,
-// and starting the bundled and installed plugins (docs/plugin-protocol.md).
+// grants and approval, and starting the bundled and installed plugins (docs/plugin-protocol.md).
 import AppKit
 
 /// First-party plugins, signed by the same team as the host.
 let firstPartyPlugins = ["dev.goob.bar.media", "dev.goob.bar.visualizer", "dev.gooblink.mac"]
 let allGrants = ["region", "toast", "takeover", "topic:media", "topic:media:command", "surface"]
+/// What an approved third-party plugin may do until the user turns more on.
+let thirdPartyDefaultGrants = ["region", "surface"]
+
+/// Whether `id` counts as first-party (on the allowlist, and not a third-party plugin the user approved by that name).
+func isFirstParty(_ id: String) -> Bool { firstPartyPlugins.contains(id) && cfg.approved[id] == nil }
+
+/// The grants a plugin has now: its defaults, plus what the user turned on, minus what the user turned off.
+/// `region` can't be taken away from a connected plugin (switching the plugin off does that).
+func grantsFor(_ id: String) -> Set<String> {
+    let defaults = isFirstParty(id) ? allGrants : thirdPartyDefaultGrants
+    return Set(defaults).union(cfg.grantsOn[id] ?? []).subtracting(cfg.grantsOff[id] ?? [])
+        .intersection(allGrants).union(["region"])
+}
 
 final class PluginSession {
     let conn: LineConnection
     let identity: Trust.Identity
     let firstParty: Bool
+    /// For a third-party plugin: what its signature said when it connected (kept for "Revoke Approval").
+    let signature: Trust.Description?
     var greeted = false
     var pluginId = "", name = "", version = ""
     var grants: Set<String> = []
@@ -19,6 +34,9 @@ final class PluginSession {
     var lastHeard = Date()
     var connectedAt = Date()
     var sentSize: (CGFloat, Bool)?
+    /// Messages dropped for going over the rate limit (Limits.pluginRate), and whether that ended the connection.
+    var dropped = 0, droppedOut = false
+    private var topicRequestsWaiting = 0
     weak var host: PluginHost?
     lazy var view = RegionView(emit: { [weak self] m in self?.conn.send(m) }, images: { [weak self] id in self?.image(id) })
 
@@ -30,14 +48,15 @@ final class PluginSession {
         return e.img
     }
 
-    // render coalescing: at most 30 a second, the last one wins
-    private var pendingRender: [JSON]?
-    private var pendingUpdates: [JSON] = []
+    /// The region's description, cleaned (Limits.swift). `render` replaces it, `update` is merged into it; what is
+    /// shown follows at most 30 times a second.
+    private var description: [JSON] = []
+    private var dirty = false
     private var lastApplied = Date.distantPast
     private var flushScheduled = false
 
-    init(conn: LineConnection, identity: Trust.Identity, firstParty: Bool) {
-        self.conn = conn; self.identity = identity; self.firstParty = firstParty
+    init(conn: LineConnection, identity: Trust.Identity, firstParty: Bool, signature: Trust.Description?) {
+        self.conn = conn; self.identity = identity; self.firstParty = firstParty; self.signature = signature
     }
 
     func reply(_ m: JSON, _ body: JSON) {
@@ -58,30 +77,40 @@ final class PluginSession {
         case "declare": declare(m)
         case "render":
             guard grants.contains("region") else { return }
-            pendingRender = Array(m.objs("items").prefix(64)); pendingUpdates = []; flush()
+            description = DescriptionCleaner.clean(m.objs("items")); dirty = true; flush()
         case "update":
             guard grants.contains("region") else { return }
-            pendingUpdates.append(contentsOf: m.objs("items")); flush()
+            var changed = false
+            for p in m.objs("items").prefix(Limits.items) where DescriptionCleaner.merge(p, into: &description) { changed = true }
+            if changed { description = DescriptionCleaner.clean(description); dirty = true; flush() }
         case "putImage": putImage(m)
         case "toast":
             guard grants.contains("toast") else { error(m, "denied", "Not allowed to show messages"); return }
             guard let text = m.str("text") else { error(m, "invalid", "text is missing"); return }
-            host?.bar?.toast(capped(text, 300), symbol: m.str("symbol"), seconds: max(1, min(15, m.num("seconds") ?? 3)))
+            host?.bar?.toast(capped(text, Limits.textBytes), symbol: m.str("symbol").map { capped($0, 64) },
+                             seconds: m.num("seconds", in: 1...15) ?? 3)
             reply(m, ["type": "ok"])
         case "subscribe":
-            guard let list = m.list("topics") as? [String] else { error(m, "invalid", "topics must be a list of names"); return }
-            if let t = list.first(where: { !grants.contains("topic:\($0)") }) { error(m, "denied", "Not allowed to read \(t)"); return }
-            if let t = list.first(where: { $0 != "media" }) { error(m, "unsupported", "No topic \(t)"); return }
+            guard let list = m.list("topics") as? [String], list.count <= 16 else { error(m, "invalid", "topics must be a list of names"); return }
+            if let t = list.first(where: { !grants.contains("topic:\($0)") }) { error(m, "denied", "Not allowed to read \(capped(t, 32))"); return }
+            if let t = list.first(where: { $0 != "media" }) { error(m, "unsupported", "No topic \(capped(t, 32))"); return }
             let new = Set(list).subtracting(topics)
             topics = Set(list)
             reply(m, ["type": "ok"])
             if new.contains("media") { MediaBridge.shared.snapshot(to: self) }
         case "topicRequest":
-            guard let topic = m.str("topic"), let to = m.str("to"), let msg = m.obj("msg") else { error(m, "invalid", "topic, to and msg are needed"); return }
-            guard grants.contains("topic:\(topic):command") else { error(m, "denied", "Not allowed to send commands on \(topic)"); return }
-            guard topic == "media" else { error(m, "unsupported", "No topic \(topic)"); return }
+            guard let topic = m.str("topic"), let to = m.str("to"), let msg = m.obj("msg").flatMap({ SourceCleaner.finite($0) as? JSON }) else {
+                error(m, "invalid", "topic, to and msg are needed"); return
+            }
+            guard grants.contains("topic:\(topic):command") else { error(m, "denied", "Not allowed to send commands on \(capped(topic, 32))"); return }
+            guard topic == "media" else { error(m, "unsupported", "No topic \(capped(topic, 32))"); return }
             guard !["hello", "subscribe", "ping"].contains(msg.str("type") ?? "") else { error(m, "invalid", "That is the host's to send"); return }
-            MediaBridge.shared.request(to: to, msg) { [weak self] r in self?.reply(m, ["type": "topicReply", "msg": r]) }
+            guard topicRequestsWaiting < Limits.topicRequestsInFlight else { error(m, "busy", "Too many requests waiting"); return }
+            topicRequestsWaiting += 1
+            MediaBridge.shared.request(to: to, msg) { [weak self] r in
+                self?.topicRequestsWaiting -= 1
+                self?.reply(m, ["type": "topicReply", "msg": r])
+            }
         case "takeover", "createSurface": error(m, "unsupported", "Not in this version of GoobBar yet")
         case "release", "frame": break
         case "ping": reply(m, ["type": "ok"])
@@ -92,7 +121,7 @@ final class PluginSession {
     }
 
     private func hello(_ m: JSON) {
-        let protos = (m.list("protocols") ?? []).compactMap { ($0 as? NSNumber)?.intValue }
+        let protos = (m.list("protocols") ?? []).compactMap { ($0 as? NSNumber)?.doubleValue }
         guard protos.contains(1) else {
             var e: JSON = ["type": "error", "code": "protocol", "message": "GoobBar speaks protocol 1", "supported": [1]]
             if let id = m["id"] { e["re"] = id }
@@ -105,25 +134,36 @@ final class PluginSession {
         guard !cfg.pluginsOff.contains(identity.identifier) else {
             error(m, "denied", "Switched off in GoobBar's settings"); conn.hangUp(); return
         }
+        // one session per plugin id: the one already connected keeps its place, a second copy is refused
+        if host?.sessions.contains(where: { $0 !== self && $0.greeted && $0.pluginId == identity.identifier }) ?? false {
+            error(m, "busy", "Another copy of this plugin is already connected"); conn.hangUp(); return
+        }
         pluginId = identity.identifier
         name = capped(p.str("name") ?? pluginId, 100)
         version = capped(p.str("version") ?? "", 40)
-        let off = Set(cfg.grantsOff[pluginId] ?? [])
-        grants = Set(firstParty ? allGrants : ["region", "surface"]).subtracting(off).union(["region"])
+        grants = grantsFor(pluginId)
         greeted = true
         reply(m, ["type": "welcome", "protocol": 1, "host": ["id": "dev.goob.bar", "version": hostVersion],
                   "bar": ["height": 30, "scale": 2], "grants": Array(grants).sorted()])
         host?.joined(self)
     }
 
+    /// The user changed this plugin's grants: tell it, and stop what it may no longer do.
+    func regrant() {
+        let g = grantsFor(pluginId)
+        guard g != grants else { return }
+        grants = g
+        topics = topics.filter { g.contains("topic:\($0)") }
+        conn.send(["type": "grants", "grants": Array(g).sorted()])
+    }
+
     private func declare(_ m: JSON) {
         guard Date().timeIntervalSince(lastDeclare) >= 0.5 else { error(m, "busy", "At most twice a second"); return }
-        guard let r = m.obj("region"), let mn = r.num("min") else { error(m, "invalid", "region.min is needed"); return }
-        let lo = max(30, min(1000, mn))
-        let hi = max(lo, min(1000, r.num("max") ?? lo))
-        let ideal = max(lo, min(hi, r.num("ideal") ?? lo))
+        guard let r = m.obj("region"), let mn = r.num("min", in: 30...1000) else { error(m, "invalid", "region.min is needed"); return }
+        let hi = max(mn, r.num("max", in: 30...1000) ?? mn)
+        let ideal = max(mn, min(hi, r.num("ideal", in: 30...1000) ?? mn))
         lastDeclare = Date()
-        region = (lo, ideal, hi, max(0, min(100, r.num("priority") ?? 50)))
+        region = (mn, ideal, hi, r.num("priority", in: 0...100) ?? 50)
         reply(m, ["type": "ok"])
         host?.bar?.layoutRegions()
     }
@@ -132,17 +172,18 @@ final class PluginSession {
         guard let id = m.str("imageId"), let b64 = m.str("data"), ["image/png", "image/jpeg"].contains(m.str("mime") ?? "") else {
             error(m, "invalid", "imageId, mime (image/png or image/jpeg) and data are needed"); return
         }
-        guard let data = Data(base64Encoded: b64), data.count <= 512 * 1024, let img = NSImage(data: data) else {
+        guard b64.utf8.count <= 700_000, let data = Data(base64Encoded: b64), data.count <= 512 * 1024, let img = NSImage(data: data) else {
             error(m, "invalid", "Not a PNG or JPEG of at most 512 KB"); return
         }
-        images[capped(id, 200)] = (img, data.count, Date())
+        let key = capped(id, 200)
+        images[key] = (img, data.count, Date())
         var total = images.values.reduce(0) { $0 + $1.bytes }
         while total > 16 << 20, let oldest = images.min(by: { $0.value.used < $1.value.used }) {
             total -= oldest.value.bytes; images[oldest.key] = nil
         }
         reply(m, ["type": "ok"])
         // items already naming this image show it now
-        for v in allViews(view.list) where (v as? ImageItem)?.spec.str("imageId") == id { v.apply(v.spec, old: v.spec) }
+        for v in allViews(view.list) where (v as? ImageItem)?.spec.str("imageId") == key { v.apply(v.spec, old: v.spec) }
     }
 
     private func allViews(_ l: ItemList) -> [ItemView] {
@@ -157,9 +198,9 @@ final class PluginSession {
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.flushScheduled = false; self?.flush() }
             return
         }
-        lastApplied = Date()
-        if let r = pendingRender { view.render(r); pendingRender = nil }
-        if !pendingUpdates.isEmpty { view.update(pendingUpdates); pendingUpdates = [] }
+        guard dirty else { return }
+        lastApplied = Date(); dirty = false
+        view.render(description)
     }
 
     func sendSize(width: CGFloat, shown: Bool) {
@@ -178,17 +219,23 @@ let hostVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as?
 final class PluginHost {
     static let shared = PluginHost()
     static let socketPath = ConfigStore.dir.appendingPathComponent("plugins.sock").path
+    static let lockPath = ConfigStore.dir.appendingPathComponent("plugins.lock").path
     weak var bar: BarView?
     private(set) var sessions: [PluginSession] = []
     private(set) var refused: [String: RefusedPlugin] = [:]
     var changed: (() -> Void)?
     private var listener: Int32 = -1
+    private var lockFd: Int32 = -1
 
-    /// Starts listening. False when another GoobBar already answers on the socket.
+    /// Starts listening. False when another GoobBar is running. Which copy owns the socket is decided by a lock
+    /// held for as long as the host runs (the system drops it when the process ends, crash included), so a socket
+    /// file left behind by a crashed host is simply replaced.
     func start() -> Bool {
         _ = ConfigStore.shared
-        if let fd = UnixSocket.connect(Self.socketPath) { close(fd); return false }
-        guard let s = UnixSocket.listen(Self.socketPath) else { return false }
+        let fd = Darwin.open(Self.lockPath, O_RDWR | O_CREAT, 0o600)
+        guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { if fd >= 0 { close(fd) }; return false }
+        lockFd = fd
+        guard let s = UnixSocket.listen(Self.socketPath) else { return false }      // removes a stale socket first
         listener = s
         configChanged()
         NotificationCenter.default.addObserver(forName: ConfigStore.changed, object: nil, queue: .main) { [weak self] _ in self?.configChanged() }
@@ -204,35 +251,45 @@ final class PluginHost {
         sessions.forEach { $0.conn.send(["type": "bye"]); $0.conn.hangUp() }
     }
 
-    /// The approved third-party requirements, copied on the main thread for the accepting thread to read.
+    /// The approved and denied third-party plugins, copied on the main thread for the accepting thread to read.
     private let approvedLock = NSLock()
     private var approvedCopy: [String: String] = [:]
-    func configChanged() { approvedLock.lock(); approvedCopy = cfg.approved; approvedLock.unlock() }
+    private var deniedCopy: Set<String> = []
+    func configChanged() {
+        approvedLock.lock(); approvedCopy = cfg.approved; deniedCopy = Set(cfg.denied); approvedLock.unlock()
+        for s in sessions where s.greeted { s.regrant() }
+    }
 
     /// Runs on the accepting thread: the checks come before a single message is read.
     private func accepted(_ fd: Int32) {
         guard Trust.sameUser(fd) else { close(fd); return }
-        approvedLock.lock(); let approvedById = approvedCopy; approvedLock.unlock()
+        approvedLock.lock(); let approvedById = approvedCopy, denied = deniedCopy; approvedLock.unlock()
         if let who = Trust.peer(of: fd, among: firstPartyPlugins, approved: Array(approvedById.values)) {
             let first = firstPartyPlugins.contains(who.identifier) && approvedById[who.identifier] == nil
+            let sig = first ? nil : Trust.describePeer(fd)
             let conn = LineConnection(fd: fd)
-            DispatchQueue.main.async { self.open(conn, who, firstParty: first) }
+            conn.rateLimit = Limits.pluginRate
+            DispatchQueue.main.async { self.open(conn, who, firstParty: first, signature: sig) }
             return
         }
         let d = Trust.describePeer(fd)
         let conn = LineConnection(fd: fd)
+        conn.rateLimit = Limits.pluginRate
         DispatchQueue.main.async {
             let id = d?.identifier ?? "?"
-            // listed for approval: signed code that isn't posing as one of the first-party plugins
+            let isDenied = denied.contains(id)
+            // recorded (and, unless denied, listed for approval): signed code that isn't posing as a first-party plugin
             if Trust.strict, d != nil, !firstPartyPlugins.contains(id) {
                 self.refused[id] = RefusedPlugin(identifier: id, team: d?.team, developer: d?.developer, requirement: d?.requirement, at: Date())
                 self.changed?()
             }
+            let message = !Trust.strict ? "This copy of GoobBar isn't signed by a developer, so it admits no plugins"
+                : isDenied ? "You turned this plugin down in GoobBar's settings"
+                : firstPartyPlugins.contains(id) ? "Not signed as GoobBar's own plugin"
+                : "Waiting for you to allow this plugin in GoobBar's settings"
             conn.start({ m in
                 guard m.str("type") == "hello" else { conn.hangUp(); return }
-                var e: JSON = ["type": "error", "code": "denied",
-                               "message": Trust.strict ? "Waiting for you to allow this plugin in GoobBar's settings"
-                                                       : "This copy of GoobBar isn't signed by a developer, so it admits no plugins"]
+                var e: JSON = ["type": "error", "code": "denied", "message": message]
                 if let i = m["id"] { e["re"] = i }
                 conn.send(e); conn.hangUp()
             }, ended: {})
@@ -240,10 +297,17 @@ final class PluginHost {
         }
     }
 
-    private func open(_ conn: LineConnection, _ who: Trust.Identity, firstParty: Bool) {
-        let s = PluginSession(conn: conn, identity: who, firstParty: firstParty)
+    private func open(_ conn: LineConnection, _ who: Trust.Identity, firstParty: Bool, signature: Trust.Description?) {
+        let s = PluginSession(conn: conn, identity: who, firstParty: firstParty, signature: signature)
         s.host = self
         sessions.append(s)
+        conn.onDropped = { [weak s] n, out in
+            DispatchQueue.main.async {
+                guard let s else { return }
+                s.dropped = n; s.droppedOut = s.droppedOut || out
+                if out { NSLog("GoobBar: disconnected %@: over the message rate for 2 s (%d dropped)", s.pluginId, n) }
+            }
+        }
         conn.start({ [weak s] m in s?.handle(m) }, ended: { [weak self, weak s] in
             guard let self, let s else { return }
             self.sessions.removeAll { $0 === s }
@@ -280,23 +344,92 @@ final class PluginHost {
     }
 
     func disconnect(_ pluginId: String) { sessions.filter { $0.pluginId == pluginId }.forEach { $0.conn.hangUp() } }
+    func connected(_ pluginId: String) -> Bool { sessions.contains { $0.greeted && $0.pluginId == pluginId } }
 
-    func approve(_ r: RefusedPlugin) {
-        guard let req = r.requirement else { return }
-        ConfigStore.shared.c.approved[r.identifier] = req
-        refused[r.identifier] = nil
+    /// Plugins waiting for the user: refused ones that the user hasn't denied.
+    var waiting: [RefusedPlugin] { refused.values.filter { !cfg.denied.contains($0.identifier) }.sorted { $0.identifier < $1.identifier } }
+
+    /// An installed third-party plugin isn't started before it is approved, so it never connects: it is listed
+    /// from its bundle's signature instead.
+    func noteInstalled(_ e: Launcher.Entry) {
+        guard Trust.strict, refused[e.id] == nil, cfg.approved[e.id] == nil, !firstPartyPlugins.contains(e.id),
+              let d = Trust.describe(at: e.bundle), d.identifier == e.id else { return }
+        refused[e.id] = RefusedPlugin(identifier: e.id, team: d.team, developer: d.developer, requirement: d.requirement, at: Date())
+        changed?()
+    }
+
+    // MARK: the user's decisions about third-party plugins (menu bar menu, later the settings window)
+
+    /// Allows a refused plugin: records its designated requirement, then starts it (installed) or accepts it the
+    /// next time it connects (attached).
+    func approve(_ id: String) {
+        guard let r = refused[id], let req = r.requirement else { return }
+        ConfigStore.shared.c.approved[id] = req
+        ConfigStore.shared.c.denied.removeAll { $0 == id }
+        refused[id] = nil
         Launcher.shared.startAll()
+        changed?()
+    }
+
+    /// Turns a plugin down: it is no longer listed as waiting, and gets "You turned this plugin down" when it
+    /// connects. The menu lists it under "Denied", where it can still be allowed.
+    func deny(_ id: String) {
+        if !cfg.denied.contains(id) { ConfigStore.shared.c.denied.append(id) }
+        changed?()
+    }
+
+    /// Takes an approval back: the record and any grants the user gave are removed, the plugin is disconnected
+    /// (and stopped, if the host started it), and it is listed under "Other plugins" again.
+    func revoke(_ id: String) {
+        guard let req = cfg.approved[id] else { return }
+        let sig = sessions.first { $0.pluginId == id }?.signature
+        var c = cfg
+        c.approved[id] = nil; c.grantsOn[id] = nil; c.grantsOff[id] = nil
+        ConfigStore.shared.c = c
+        Launcher.shared.stop(id)
+        disconnect(id)
+        refused[id] = RefusedPlugin(identifier: id, team: sig?.team, developer: sig?.developer, requirement: req, at: Date())
+        changed?()
+    }
+
+    /// Turns one grant on or off for a plugin; a connected plugin gets a `grants` event at once.
+    func setGrant(_ id: String, _ grant: String, _ on: Bool) {
+        guard allGrants.contains(grant), grant != "region" else { return }
+        let defaults = isFirstParty(id) ? allGrants : thirdPartyDefaultGrants
+        var c = cfg
+        var onList = Set(c.grantsOn[id] ?? []), offList = Set(c.grantsOff[id] ?? [])
+        if on { offList.remove(grant); if !defaults.contains(grant) { onList.insert(grant) } }
+        else { onList.remove(grant); if defaults.contains(grant) { offList.insert(grant) } }
+        c.grantsOn[id] = onList.isEmpty ? nil : onList.sorted()
+        c.grantsOff[id] = offList.isEmpty ? nil : offList.sorted()
+        ConfigStore.shared.c = c
         changed?()
     }
 }
 
 /// Starts bundled and installed plugins (`*.goobplugin`), keeps them running, and stops them.
+///
+/// A plugin that exits on its own is started again after 1, 3, 10 and 30 s; one that ran for at least
+/// `healthy` seconds before it exited starts that count afresh. After the fifth quick exit in a row it is left
+/// stopped, and the menu offers "Start Again".
 final class Launcher {
     static let shared = Launcher()
-    struct Entry { let id: String; let name: String; let exe: URL; let bundled: Bool }
+    struct Entry { let id: String; let name: String; let exe: URL; let bundle: URL; let bundled: Bool }
+    static let delays: [Double] = [1, 3, 10, 30]
+    static let healthy: Double = 60
+
+    enum Status: Equatable {
+        case running, starting, restarting(at: Date), stoppedAfterCrashes, off, notApproved, notRunning
+    }
+
     private var running: [String: Process] = [:]
-    private var restarts: [String: Int] = [:]
+    private var startedAt: [String: Date] = [:]
+    /// Exits in a row that came before a healthy run.
+    private(set) var crashes: [String: Int] = [:]
+    private var restartAt: [String: Date] = [:]
+    private var gaveUp: Set<String> = []
     private var stopping: Set<String> = []
+    var changed: (() -> Void)?
 
     static var installedDir: URL { ConfigStore.dir.appendingPathComponent("Plugins", isDirectory: true) }
 
@@ -307,18 +440,22 @@ final class Launcher {
             guard let dir, let list = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
             for u in list where u.pathExtension == "goobplugin" {
                 guard let b = Bundle(url: u), let id = b.bundleIdentifier, let exe = b.executableURL else { continue }
-                out.append(Entry(id: id, name: (b.infoDictionary?["CFBundleName"] as? String) ?? id, exe: exe, bundled: bundled))
+                out.append(Entry(id: id, name: (b.infoDictionary?["CFBundleName"] as? String) ?? id, exe: exe, bundle: u, bundled: bundled))
             }
         }
         return out
     }
 
+    private func mayStart(_ e: Entry) -> Bool {
+        if cfg.pluginsOff.contains(e.id) || gaveUp.contains(e.id) { return false }
+        // third-party plugins only once the user has approved them; until then they are listed for approval
+        if !e.bundled && !firstPartyPlugins.contains(e.id) && cfg.approved[e.id] == nil { PluginHost.shared.noteInstalled(e); return false }
+        // a copy that started itself is already connected (one session per id)
+        return !PluginHost.shared.connected(e.id)
+    }
+
     func startAll() {
-        for e in available() where !cfg.pluginsOff.contains(e.id) && running[e.id] == nil {
-            // third-party plugins only once the user has approved them
-            if !e.bundled && !firstPartyPlugins.contains(e.id) && cfg.approved[e.id] == nil { continue }
-            start(e)
-        }
+        for e in available() where running[e.id] == nil && restartAt[e.id] == nil && mayStart(e) { start(e) }
     }
 
     private func start(_ e: Entry) {
@@ -328,20 +465,34 @@ final class Launcher {
         env["GOOBBAR_SOCKET"] = PluginHost.socketPath
         p.environment = env
         p.standardInput = FileHandle.nullDevice
-        p.terminationHandler = { [weak self] _ in DispatchQueue.main.async { self?.ended(e) } }
-        do { try p.run(); running[e.id] = p } catch { NSLog("GoobBar: couldn't start plugin %@", e.id) }
+        p.terminationHandler = { [weak self] proc in
+            let status = proc.terminationStatus, signal = proc.terminationReason == .uncaughtSignal
+            DispatchQueue.main.async { self?.ended(e, status: status, signal: signal) }
+        }
+        do { try p.run(); running[e.id] = p; startedAt[e.id] = Date() } catch { NSLog("GoobBar: couldn't start plugin %@", e.id) }
+        changed?()
     }
 
-    private func ended(_ e: Entry) {
+    private func ended(_ e: Entry, status: Int32, signal: Bool) {
         running[e.id] = nil
+        let ran = Date().timeIntervalSince(startedAt[e.id] ?? Date())
+        defer { changed?() }
         if stopping.remove(e.id) != nil { return }
         guard !cfg.pluginsOff.contains(e.id) else { return }
-        let n = restarts[e.id, default: 0]
-        let delays: [Double] = [1, 5, 30]
-        guard n < delays.count else { return }                // given up: the user switches it off and on again
-        restarts[e.id] = n + 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + delays[n]) { [weak self] in
-            guard let self, self.running[e.id] == nil, !cfg.pluginsOff.contains(e.id) else { return }
+        if ran >= Self.healthy { crashes[e.id] = 0 }            // it had been running fine: a fresh budget
+        let n = crashes[e.id, default: 0]
+        NSLog("GoobBar: plugin %@ exited (%@ %d) after %.0f s, exit %d in a row", e.id, signal ? "signal" : "status", status, ran, n + 1)
+        guard n < Self.delays.count else {
+            gaveUp.insert(e.id)                                  // the menu offers "Start Again"
+            return
+        }
+        crashes[e.id] = n + 1
+        let at = Date().addingTimeInterval(Self.delays[n])
+        restartAt[e.id] = at
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.delays[n]) { [weak self] in
+            guard let self, self.restartAt[e.id] == at else { return }
+            self.restartAt[e.id] = nil
+            guard self.running[e.id] == nil, self.mayStart(e) else { self.changed?(); return }
             self.start(e)
         }
     }
@@ -354,6 +505,7 @@ final class Launcher {
     }
 
     func stop(_ id: String) {
+        restartAt[id] = nil
         guard let p = running[id] else { return }
         stopping.insert(id)
         PluginHost.shared.disconnect(id)
@@ -361,8 +513,33 @@ final class Launcher {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { if p.isRunning { kill(p.processIdentifier, SIGKILL) } }
     }
 
-    /// Switched on again: a fresh start, with the restart count reset.
-    func reset(_ id: String) { restarts[id] = 0; startAll() }
+    /// "Start Again" after repeated crashes, or switched on again: a fresh start with the count reset.
+    func startAgain(_ id: String) { crashes[id] = 0; gaveUp.remove(id); restartAt[id] = nil; startAll(); changed?() }
 
     func stopAll() { for id in running.keys { stop(id) } }
+
+    func status(_ id: String) -> Status {
+        if cfg.pluginsOff.contains(id) { return .off }
+        if gaveUp.contains(id) { return .stoppedAfterCrashes }
+        if let at = restartAt[id] { return .restarting(at: at) }
+        if running[id] != nil { return PluginHost.shared.connected(id) ? .running : .starting }
+        if PluginHost.shared.connected(id) { return .running }
+        if let e = available().first(where: { $0.id == id }), !e.bundled, !firstPartyPlugins.contains(id), cfg.approved[id] == nil { return .notApproved }
+        return .notRunning
+    }
+
+    /// The status in a few words, for the menu.
+    func statusText(_ id: String) -> String {
+        let n = crashes[id, default: 0]
+        switch status(id) {
+        case .running: return "Running"
+        case .starting: return "Starting…"
+        case .restarting(let at):
+            return "Restarting in \(max(1, Int(at.timeIntervalSinceNow.rounded(.up)))) s (exited \(n) time\(n == 1 ? "" : "s") in a row)"
+        case .stoppedAfterCrashes: return "Stopped after \(Self.delays.count + 1) crashes in a row"
+        case .off: return "Off"
+        case .notApproved: return "Waiting for you to allow it"
+        case .notRunning: return "Not running"
+        }
+    }
 }

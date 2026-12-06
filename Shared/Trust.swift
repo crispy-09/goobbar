@@ -74,6 +74,14 @@ enum Trust {
         return nil
     }
 
+    /// Whether the peer's running code satisfies `requirement` (text). Unlike `peer(of:among:)` this doesn't need a
+    /// Team ID of this program's own: a third-party or ad hoc plugin uses it to check the host against the
+    /// requirement pinned in the SDK.
+    static func peer(of fd: Int32, satisfies requirement: String) -> Bool {
+        guard sameUser(fd), let code = peerCode(fd) else { return false }
+        return satisfies(code, requirement)
+    }
+
     private static func satisfies(_ code: SecCode, _ text: String) -> Bool {
         var req: SecRequirement?
         guard SecRequirementCreateWithString(text as CFString, [], &req) == errSecSuccess, let req else { return false }
@@ -85,6 +93,19 @@ enum Trust {
         guard sameUser(fd), let code = peerCode(fd) else { return nil }
         var st: SecStaticCode?
         guard SecCodeCopyStaticCode(code, [], &st) == errSecSuccess, let st else { return nil }
+        return describe(static: st)
+    }
+
+    /// What the signature of the code at `url` (a bundle or a program) says, without running it: for installed
+    /// plugins, which are listed for approval before they are ever started.
+    static func describe(at url: URL) -> Description? {
+        var st: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &st) == errSecSuccess, let st,
+              SecStaticCodeCheckValidity(st, [], nil) == errSecSuccess else { return nil }
+        return describe(static: st)
+    }
+
+    private static func describe(static st: SecStaticCode) -> Description? {
         var dict: CFDictionary?
         guard SecCodeCopySigningInformation(st, SecCSFlags(rawValue: kSecCSSigningInformation), &dict) == errSecSuccess,
               let d = dict as? [String: Any] else { return nil }

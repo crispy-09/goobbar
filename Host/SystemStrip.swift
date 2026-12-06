@@ -146,6 +146,10 @@ final class SystemStrip: NSView {
     /// The width the strip needs now (0: nothing to show).
     private(set) var wanted: CGFloat = 0
     weak var bar: BarView?
+    /// Something has the whole bar (a takeover, a notification's toast): the strip is fading out or hidden, and
+    /// takes no touches from the moment it was covered.
+    var covered = false
+    override func hitTest(_ p: NSPoint) -> NSView? { covered ? nil : super.hitTest(p) }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -335,7 +339,7 @@ final class SystemStrip: NSView {
     /// For the hooks: what is on the strip, and a touch on one of its parts.
     var debugState: String {
         let ids = shown.map { ($0 as? StripButton)?.id ?? "slider" }
-        return "strip=\(ids.joined(separator: ",")) expanded=\(expanded) panel=\(panel.rawValue) width=\(Int(wanted)) hidden=\(isHidden || superview == nil) frame=\(frame) slider=\(String(format: "%.2f", slider.value)) volumeSymbol=\(own["volume"]?.symbol ?? "")"
+        return "strip=\(ids.joined(separator: ",")) expanded=\(expanded) panel=\(panel.rawValue) width=\(Int(wanted)) hidden=\(isHidden || superview == nil) covered=\(covered) frame=\(frame) slider=\(String(format: "%.2f", slider.value)) volumeSymbol=\(own["volume"]?.symbol ?? "")"
     }
     func debugButton(_ id: String) -> StripButton? { shown.compactMap { $0 as? StripButton }.first { $0.id == id } }
     func debugSlider(_ v: Double) -> Bool {

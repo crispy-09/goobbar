@@ -115,7 +115,7 @@ final class PluginSession {
             guard grants.contains("toast") else { error(m, "denied", "Not allowed to show messages"); return }
             guard let text = m.str("text") else { error(m, "invalid", "text is missing"); return }
             host?.bar?.toast(capped(text, Limits.textBytes), symbol: m.str("symbol").map { capped($0, 64) },
-                             seconds: m.num("seconds", in: 1...15) ?? 3)
+                             seconds: m.num("seconds", in: 1...15) ?? 3, wide: region == nil)
             reply(m, ["type": "ok"])
         case "subscribe":
             guard let list = m.list("topics") as? [String], list.count <= 16 else { error(m, "invalid", "topics must be a list of names"); return }

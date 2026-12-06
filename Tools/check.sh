@@ -2,7 +2,7 @@
 # Tools/check.sh [build-dir]: the security and robustness checks from the review, run live against a second,
 # preview-only host with its own folder (GOOBBAR_HOME), so it can run beside the GoobBar on the Touch Bar.
 # Needs a development build (`./build.sh build/dev`). Prints PASS/FAIL per check and exits non-zero on a failure.
-# Section 4b takes the keyboard for a moment three times (a reply typed on the bar): don't type meanwhile.
+# Sections 4b and 16 take the keyboard for a moment (three times and once) (a reply typed on the bar): don't type meanwhile.
 # Leaves nothing behind: the host, the test source and the probes are stopped and the folder removed.
 set -u
 cd "${0:A:h}/.."
@@ -332,6 +332,22 @@ hook strip tap more > /dev/null; sleep 0.5
 expect "dmp | grep -qE '^  text line .* label=\(0\.0, '" "with ‹ open the centred line starts at its item's left edge"
 hook strip tap more > /dev/null; sleep 0.3
 hook set media controlsVolume false > /dev/null; hook set media controlsSpeed false > /dev/null
+
+print "== 16: a notification has the whole bar: banner, question, the toast after a reply, and the bar as it was afterwards"
+before=$(hook dump | grep -E '^dev.goob.bar.media ' | sed -n 's/.* frame=\(([^)]*)\).*/\1/p'); sbefore=$(strip | sed -n 's/.* frame=\(([^)]*)\).*/\1/p')
+hook takeoverforget > /dev/null; hook askforget > /dev/null
+"$B/GoobProbeFirstParty" banner normal 20 hold > "$H/wb.log" 2>&1 & WP=$!
+waitfor "$H/wb.log" "takeover normal: true"; sleep 0.4
+expect "hook dump | grep -q '^dev.goob.bar.visualizer .*frame=(46.0, 0.0, 948.0, 30.0) hidden=false' && strip | grep -q 'hidden=true covered=true'" "a banner spans the bar from beside ✕ to the right edge, the strip hidden"
+expect "[[ \"\$(hook finger 990 look)\" == 'dev.goob.bar.visualizer clear' ]]" "a touch where the strip was reaches the banner's button there"
+hook finger 900 > /dev/null; sleep 0.8                 # Reply: the bar given back, the question typed on the bar
+expect "hook dump | grep -q 'typing=true .* width=6[0-9][0-9]' && [[ \"\$(hook finger 990 look)\" != strip* ]]" "the reply line has the whole bar and the strip takes no touch under it"
+hook answer "hello" > /dev/null; sleep 0.5          # answered: the probe confirms it with a toast, as GoobLink does
+expect "strip | grep -q 'covered=true' && [[ \"\$(hook finger 990 look)\" != strip* ]]" "the toast after the answer has the whole bar too, the strip hidden"
+sleep 2.4
+after=$(hook dump | grep -E '^dev.goob.bar.media ' | sed -n 's/.* frame=\(([^)]*)\).*/\1/p'); safter=$(strip | sed -n 's/.* frame=\(([^)]*)\).*/\1/p')
+expect "[[ '$before' == '$after' && '$sbefore' == '$safter' ]] && strip | grep -q 'hidden=false covered=false' && [[ \"\$(hook finger 985 look)\" == 'strip library' ]]" "afterwards the media region and the strip are as before ($after, strip $safter)"
+kill $WP 2>/dev/null
 
 alive || fail "the host is still running at the end"
 print

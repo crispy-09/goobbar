@@ -136,16 +136,41 @@ final class BarView: NSView {
         }
     }
 
+    /// Shows or hides the strip. Hidden while something has the whole bar (a takeover, a toast from a plugin
+    /// without a region): it takes no touches from that moment, and fades out (Motion.swift) while a change the
+    /// user caused is laid out; it comes back the same way.
+    private var stripFading = false
+    private func setStripShown(_ on: Bool) {
+        if on {
+            strip.covered = false
+            guard strip.isHidden || stripFading else { return }
+            let fade = Motion.active || stripFading
+            strip.isHidden = false; stripFading = false
+            if fade { Motion.fadeIn(strip) } else { Motion.reset(strip) }
+        } else {
+            strip.covered = true
+            guard !strip.isHidden, !stripFading else { return }
+            guard Motion.active, strip.superview != nil else { strip.isHidden = true; return }
+            stripFading = true
+            Motion.fadeOut(strip) { [weak self] in
+                guard let self, self.stripFading else { return }
+                self.stripFading = false; self.strip.isHidden = true; Motion.reset(self.strip)
+            }
+        }
+    }
+
     /// Shares the width among the plugins (docs/plugin-protocol.md, "How the width is shared").
     func layoutRegions() {
         regions.removeAll { $0.superview == nil }
         let live = PluginHost.shared.sessions.filter { $0.greeted && ($0.region != nil || $0 === Takeover.shared.holder) }
         let ordered = Self.inOrder(live)
-        var avail = barSize.width - 2 * Self.edge
+        // the bar as wide as it is drawn (on the Touch Bar the system's window is a few points wider than barSize)
+        let barRight = content.bounds.width > 0 ? content.bounds.width : barSize.width
+        var avail = barRight - 2 * Self.edge
         // a takeover: its plugin alone, across the whole bar but for the host's close button (and, for a
         // third-party plugin, its name) at the left edge; everyone else is told it isn't shown meanwhile
         if let t = Takeover.shared.holder, t.greeted {
-            strip.isHidden = true
+            setStripShown(false)
             let gw = takeoverGuard.show(for: t)
             takeoverGuard.frame = NSRect(x: Self.edge, y: 0, width: gw, height: barSize.height)
             if takeoverGuard.superview == nil {
@@ -166,15 +191,14 @@ final class BarView: NSView {
         }
         takeoverGuard.removeFromSuperview()
         // the strip of buttons keeps the right end; the plugins share what is left of it
-        let stripWasHidden = strip.isHidden
         strip.rebuild()
         let sw = strip.wanted
-        strip.isHidden = sw <= 0
+        // (under a toast that has the whole bar the strip is hidden, but keeps its width: the regions don't move)
+        setStripShown(sw > 0 && !wideToast)
         if sw > 0 {
             let f = NSRect(x: Self.edge + avail - sw, y: 0, width: sw, height: barSize.height)
             // at once: what is in it glides (SystemStrip.rebuild)
             strip.frame = f
-            if stripWasHidden && Motion.active { Motion.fadeIn(strip) }
             avail -= sw + Self.between
         }
         var shown = ordered
@@ -208,7 +232,6 @@ final class BarView: NSView {
         // left edge, the last one out to its right edge, under the strip (drawn over it) and the margins. The row,
         // and every touch, stays inside the region. (docs/plugin-protocol.md, "Behind the strip")
         let placedIds = ordered.filter { width[ObjectIdentifier($0)] != nil }
-        let barRight = content.bounds.width > 0 ? content.bounds.width : barSize.width
         var x = Self.edge
         for s in ordered {
             if let w = width[ObjectIdentifier(s)] {
@@ -241,9 +264,14 @@ final class BarView: NSView {
         PluginHost.shared.sessions.filter { $0.greeted && !$0.view.isHidden && !$0.view.fading && $0.view.superview != nil }
             .max { $0.view.frame.width < $1.view.frame.width }?.view
     }
-    private weak var underToast: RegionView?
+    private var underToast: [RegionView] = []
+    /// A toast from a plugin without a region of its own (a notification's, GoobLink's "Sent") is up: it has the
+    /// whole bar, as its banner would, and the strip is hidden meanwhile.
+    private(set) var wideToast = false
 
-    func toast(_ text: String, symbol: String?, seconds: Double) {
+    /// `wide`: across the whole bar, edge to edge, over the strip (which is hidden for the while) and every region;
+    /// otherwise over the main region.
+    func toast(_ text: String, symbol: String?, seconds: Double, wide: Bool = false) {
         let a = NSMutableAttributedString()
         if let symbol, let img = bakedSymbol(symbol, 13) {
             let att = NSTextAttachment(); att.image = img
@@ -255,11 +283,18 @@ final class BarView: NSView {
         let p = NSMutableParagraphStyle(); p.alignment = .center; p.lineBreakMode = .byTruncatingTail
         a.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: a.length))
         toastLabel.attributedStringValue = a
-        // the toast takes the main region's place: that region fades out under it, and back afterwards
+        // the toast takes the main region's place (or the whole bar's: every region and the strip): what it
+        // covers fades out under it, and back afterwards
         let region = mainRegion
-        if let u = underToast, u !== region { u.alphaValue = 1 }
-        underToast = region
-        let f = region.map { content.convert($0.frame, to: self) } ?? bounds.insetBy(dx: Self.edge, dy: 0)
+        let under = wide ? PluginHost.shared.sessions.map(\.view).filter { $0.superview != nil && !$0.isHidden } : region.map { [$0] } ?? []
+        for u in underToast where !under.contains(where: { $0 === u }) { u.alphaValue = 1 }
+        underToast = under
+        let whole = content.convert(NSRect(x: Self.edge, y: 0, width: content.bounds.width - 2 * Self.edge, height: content.bounds.height), to: self)
+        let f = wide ? whole : region.map { content.convert($0.frame, to: self) } ?? whole
+        if wide != wideToast {
+            wideToast = wide
+            Motion.animating { layoutRegions() }
+        }
         toastView.frame = f
         toastView.isHidden = false
         let h = ceil(toastLabel.intrinsicContentSize.height)
@@ -267,15 +302,20 @@ final class BarView: NSView {
         NSAnimationContext.runAnimationGroup { c in
             c.duration = 0.2
             toastView.animator().alphaValue = 1
-            region?.animator().alphaValue = 0
+            for u in under { u.animator().alphaValue = 0 }
         }
         toastTimer?.invalidate()
         toastTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            if self.wideToast {
+                self.wideToast = false
+                Motion.animating { self.layoutRegions() }          // the strip comes back
+            }
             NSAnimationContext.runAnimationGroup({ c in
                 c.duration = 0.3
-                self?.toastView.animator().alphaValue = 0
-                self?.underToast?.animator().alphaValue = 1
-            }, completionHandler: {
+                self.toastView.animator().alphaValue = 0
+                for u in self.underToast { u.animator().alphaValue = 1 }
+            }, completionHandler: { [weak self] in
                 guard let self, self.toastTimer?.isValid != true else { return }     // not when a newer toast is up
                 self.toastView.isHidden = true
             })

@@ -119,7 +119,8 @@ func runBanner() {
     let p = GoobBarPlugin(id: Trust.own?.identifier ?? "dev.goob.probe", name: "Probe Banner", version: "1")
     p.region = nil
     let pri = args.count > 2 ? args[2] : "normal", secs = args.count > 3 ? Double(args[3]) ?? 6 : 6
-    func ask() { p.ask(prompt: "Reply to the probe", placeholder: "Message") { t in say("answer: \(t.map { "\($0.utf8.count) bytes" } ?? "none")") } }
+    // an answer is confirmed with a toast, as GoobLink's plugin does ("Sent")
+    func ask() { p.ask(prompt: "Reply to the probe", placeholder: "Message") { t in say("answer: \(t.map { "\($0.utf8.count) bytes" } ?? "none")"); if t != nil { p.toast("Sent", symbol: "checkmark", seconds: 2) } } }
     p.onWelcome = { g in
         say("welcome, grants \(g.sorted())")
         p.render([["kind": "symbol", "id": "s", "name": "bell.fill", "size": 14],

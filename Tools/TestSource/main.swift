@@ -3,12 +3,14 @@
 // artwork. Nothing makes a sound. It exists so GoobBar's media plugin can be built and tested before GoobMusic.
 //
 //   GoobTestSource [--paused] [--latency S] [--no-words] [--quiet] [--queue N] [--claim-id ID] [--hostile] [--speaks N]
-//                  [--flood-lyrics N] [--live] [--id-suffix X] [--stopped] [--no-levels]
+//                  [--flood-lyrics N] [--live] [--id-suffix X] [--stopped] [--no-levels] [--kind K]
 //
 // --id-suffix X serves `dev.goob.testsource.X` (named "Test source X"), a second source beside the first, for the
 // media plugin's source chooser. --stopped starts with nothing loaded (`playback: stopped`, `track: null`) until
-// `play`. It offers `rate` (`setRate`, 0.5–3) and the proposed `levels` topic (docs/contract-feedback.md): made-up
-// sound levels, 16 bands at 30 a second, while playing and subscribed (--no-levels leaves the capability out).
+// `play`. It offers `rate` (`setRate`, 0.5–3), `volume` (`setVolume`), `like` (`setLiked`, kept in memory only),
+// `queueEdit` (`moveQueueItem`, `removeQueueItem`, `clearQueue`) and the `levels` topic: made-up sound levels, 16
+// bands at 30 a second, while playing and subscribed, one all-zero message when playback stops, and a message
+// dropped rather than queued when the consumer is behind (--no-levels leaves the capability out).
 //
 // --queue N makes the queue N items long (the three songs over and over), to exercise the 200-item window,
 // getQueue paging and playQueueItem.
@@ -99,6 +101,9 @@ final class Player {
     var lastActive = nowMs()
     var latency: Double = { if let i = args.firstIndex(of: "--latency"), i + 1 < args.count { return Double(args[i + 1]) ?? 0 }; return 0 }()
     var queueRevision = 1
+    var volume = 0.8
+    /// Liked songs, by index in `tracks` (in memory only).
+    var liked: Set<Int> = [1]
     var onChange: ((Set<String>) -> Void)?
 
     var track: Track { tracks[queue[index]] }
@@ -124,6 +129,28 @@ final class Player {
         onChange?(["state", "lyrics", "queue"])
     }
     func next() { jump(index + 1) }
+    // queue edits (contract: queueEdit). `index` is in the whole queue; the playing item keeps playing when moved.
+    func move(_ from: Int, to: Int) {
+        let item = queue.remove(at: from)
+        queue.insert(item, at: to)
+        if from == index { index = to }
+        else if from < index && to >= index { index -= 1 }
+        else if from > index && to <= index { index += 1 }
+        queueRevision += 1; onChange?(["queue"])
+    }
+    func remove(_ i: Int) {
+        guard queue.count > 1 else { return }
+        queue.remove(at: i)
+        queueRevision += 1
+        if i < index { index -= 1; onChange?(["queue"]) }
+        else if i == index { index = index % queue.count; reanchor(0); lastActive = nowMs(); onChange?(["state", "lyrics", "queue"]) }
+        else { onChange?(["queue"]) }
+    }
+    func clearAfter() {
+        guard index + 1 < queue.count else { return }
+        queue.removeSubrange((index + 1)...)
+        queueRevision += 1; onChange?(["queue"])
+    }
     func previous() { if position > 3 { seek(0) } else { jump(index - 1) } }
 
     /// Called often: at the end of a song, go on to the next one.
@@ -140,6 +167,12 @@ let live = args.contains("--live")
 func trackJSON(_ t: Track) -> JSON {
     ["id": t.id, "title": t.title, "artist": t.artist, "album": t.album, "albumArtist": t.artist,
      "duration": live ? NSNull() : t.duration, "artwork": ["id": t.artId, "mime": "image/png"]]
+}
+/// The playing track, with `liked` (only `state` carries it).
+func playingJSON() -> JSON {
+    var t = trackJSON(player.track)
+    t["liked"] = player.liked.contains(player.queue[player.index])
+    return t
 }
 
 func stateJSON() -> JSON {
@@ -158,9 +191,9 @@ func stateJSON() -> JSON {
         return ["type": "state", "playback": "stopped", "track": NSNull(), "position": 0, "positionAt": nowMs(), "rate": 1.0,
                 "can": ["play": true, "pause": false, "next": false, "previous": false, "seek": false], "lastActive": p.lastActive]
     }
-    return ["type": "state", "playback": p.playing ? "playing" : "paused", "track": trackJSON(p.track),
+    return ["type": "state", "playback": p.playing ? "playing" : "paused", "track": playingJSON(),
             "position": (p.position * 1000).rounded() / 1000, "positionAt": nowMs(), "positionCoarse": false,
-            "outputLatency": p.latency, "rate": p.rate,
+            "outputLatency": p.latency, "rate": p.rate, "volume": p.volume,
             "can": ["play": !p.playing, "pause": p.playing, "next": true, "previous": true, "seek": true],
             "lastActive": p.lastActive]
 }
@@ -220,7 +253,9 @@ func artwork(_ id: String, maxSize: Int) -> JSON? {
 
 // MARK: - Consumers
 
-let capabilities = ["play", "pause", "next", "previous", "seek", "queue", "lyrics", "artwork", "playItems", "rate"]
+/// --kind K: the kind it says it is (library by default; `system` to stand in for "whatever else plays").
+let sourceKind: String = { if let i = args.firstIndex(of: "--kind"), i + 1 < args.count { return args[i + 1] }; return "library" }()
+let capabilities = ["play", "pause", "next", "previous", "seek", "queue", "lyrics", "artwork", "playItems", "rate", "volume", "like", "queueEdit"]
     + (args.contains("--no-levels") ? [] : ["levels"])
 /// The protocol versions this source speaks. `--speaks N` pretends to speak only N while the descriptor still says
 /// [1] (an out-of-date descriptor), to test a consumer's handling of a `protocol` refusal.
@@ -304,7 +339,7 @@ final class Consumer {
                 conn.send(e); conn.hangUp(); return
             }
             greeted = true
-            reply(m, ["type": "welcome", "protocol": chosen, "source": ["id": claimedId, "name": sourceName, "kind": "library"],
+            reply(m, ["type": "welcome", "protocol": chosen, "source": ["id": claimedId, "name": sourceName, "kind": sourceKind],
                       "capabilities": capabilities])
             log("\(who) said hello")
             return
@@ -340,6 +375,28 @@ final class Consumer {
             guard player.queue.indices.contains(i), tracks[player.queue[i]].id == itemId else { error(m, "stale", "The queue has changed"); return }
             player.jump(i); reply(m, ["type": "ok"])
         case "playItems": playItems(m)
+        case "moveQueueItem", "removeQueueItem":
+            guard let i = clampedInt(m.num("index"), -1, Int(Int32.max)), let itemId = m.str("itemId") else {
+                error(m, "invalid", "index and itemId are needed"); return
+            }
+            guard player.queue.indices.contains(i), tracks[player.queue[i]].id == itemId else { error(m, "stale", "The queue has changed"); return }
+            if type == "removeQueueItem" { player.remove(i); log("\(who) removed item \(i)") }
+            else {
+                guard let to = clampedInt(m.num("to"), -1, Int(Int32.max)), player.queue.indices.contains(to) else { error(m, "invalid", "to is out of range"); return }
+                player.move(i, to: to); log("\(who) moved item \(i) to \(to)")
+            }
+            reply(m, ["type": "ok"])
+        case "clearQueue": player.clearAfter(); log("\(who) cleared the queue"); reply(m, ["type": "ok"])
+        case "setLiked":
+            guard let l = m.bool("liked") else { error(m, "invalid", "liked is missing"); return }
+            if let t = m.str("trackId"), t != player.track.id { error(m, "stale", "Another song is playing now"); return }
+            let k = player.queue[player.index]
+            if l { player.liked.insert(k) } else { player.liked.remove(k) }
+            log("\(who) set liked \(l)")
+            reply(m, ["type": "ok"]); player.onChange?(["state"])
+        case "setVolume":
+            guard let v = m.num("volume") else { error(m, "invalid", "volume is missing"); return }
+            player.volume = min(1, max(0, v)); reply(m, ["type": "ok"]); player.onChange?(["state"])
         case "setRate":
             guard let r = m.num("rate") else { error(m, "invalid", "rate is missing"); return }
             player.setRate(min(3, max(0.5, r))); reply(m, ["type": "ok"])
@@ -384,7 +441,7 @@ unlink(descPath)
 guard let listener = UnixSocket.listen(sockPath) else { log("can't listen (path too long?)"); exit(2) }
 
 func writeDescriptor() {
-    let d: JSON = ["contract": "goob.media-source", "protocols": descriptorProtocols, "id": sourceId, "name": sourceName, "kind": "library",
+    let d: JSON = ["contract": "goob.media-source", "protocols": descriptorProtocols, "id": sourceId, "name": sourceName, "kind": sourceKind,
                    "socket": sockName, "pid": Int(getpid())]
     guard let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) else { return }
     let tmp = run.appendingPathComponent("\(key).tmp").path
@@ -437,9 +494,18 @@ Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in player.tick() 
 // every beat at 120 bpm in the low bands, a hat on the off-beats in the high ones, and a slow wash in between;
 // nothing is listened to. `at` is when the listener hears it (Unix ms), as the proposal says.
 var levelPhase = 0.0
+var levelsSent = false
 Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
     let want = consumers.filter { $0.greeted && $0.topics.contains("levels") }
-    guard !want.isEmpty, player.playing else { return }
+    guard !want.isEmpty else { levelsSent = false; return }
+    guard player.playing else {
+        // playback stopped: one message with every band at 0, then nothing
+        if levelsSent { let z: JSON = ["type": "levels", "at": nowMs() + player.latency * 1000, "bands": Array(repeating: 0.0, count: 16)]
+            for c in want { c.conn.sendLatest("levels", z) } }
+        levelsSent = false
+        return
+    }
+    levelsSent = true
     let t = player.position
     let beat = t * 2, frac = beat - beat.rounded(.down)
     let kick = exp(-frac * 7), hat = exp(-abs(frac - 0.5) * 18)
@@ -450,8 +516,10 @@ Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
         let v = kick * max(0, 1 - x * 2.2) * 0.9 + hat * max(0, x * 1.6 - 0.6) * 0.8 + wash * (1 - abs(x - 0.45)) * 0.7
         return (min(1, max(0, v + Double.random(in: -0.04...0.04))) * 1000).rounded() / 1000
     }
-    let m: JSON = ["type": "levels", "at": nowMs(), "bands": bands]
-    for c in want { c.conn.send(m) }
+    // `at`: when this sound reaches the output (the player's position now, heard `latency` later)
+    let m: JSON = ["type": "levels", "at": nowMs() + player.latency * 1000, "bands": bands]
+    // dropped, not queued, when the consumer hasn't taken the last one yet: levels never delay `state`
+    for c in want { c.conn.sendLatest("levels", m) }
 }
 
 if let i = args.firstIndex(of: "--flood-lyrics"), i + 1 < args.count, let n = Double(args[i + 1]), n > 0 {

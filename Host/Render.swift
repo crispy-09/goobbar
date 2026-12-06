@@ -387,9 +387,11 @@ final class ButtonItem: ItemView {
     override func apply(_ spec: JSON, old: JSON) {
         super.apply(spec, old: old)
         let color = NSColor.white.withAlphaComponent(enabled ? 1 : 0.35)
+        // a symbol may take one colour of its own (the accent for "on", as the suite does); text stays white
+        let symbolColor = (NSColor(hex: spec.str("color")) ?? .white).withAlphaComponent(enabled ? 1 : 0.35)
         let centred = NSMutableParagraphStyle(); centred.alignment = .center; centred.lineBreakMode = .byTruncatingTail
         if let s = spec.str("symbol") {
-            image.image = bakedSymbol(s, CGFloat(spec.num("size", in: 6...Limits.symbolSize) ?? 15), color)
+            image.image = bakedSymbol(s, CGFloat(spec.num("size", in: 6...Limits.symbolSize) ?? 15), symbolColor)
             title.isHidden = true; image.isHidden = false
             subtitle.isHidden = true
         } else if let sub = spec.str("subtitle") {
@@ -643,6 +645,7 @@ final class ItemList {
         case "progress": return ProgressItem(id: id, kind: kind)
         case "group": return GroupItem(id: id, kind: kind)
         case "surface": return SurfaceItem(id: id, kind: kind)
+        case "strip": return StripItem(id: id, kind: kind)
         default: return SpacerItem(id: id, kind: kind)        // spacer, and kinds this host doesn't know
         }
     }

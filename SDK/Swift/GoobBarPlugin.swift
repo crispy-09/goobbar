@@ -25,6 +25,8 @@ final class GoobBarPlugin {
     var onSize: ((_ width: Double, _ shown: Bool) -> Void)?
     var onGesture: ((_ item: String, _ kind: String, _ dx: Double) -> Void)?
     var onPress: ((_ item: String) -> Void)?
+    /// A `strip` item's events: `action` is tap, move, remove, clear or interact; the whole event is passed.
+    var onStrip: ((_ item: String, _ action: String, _ event: JSON) -> Void)?
     var onSeek: ((_ item: String, _ fraction: Double, _ phase: String) -> Void)?
     var onTouch: ((_ item: String, _ phase: String, _ x: Double) -> Void)?
     var onVisible: ((Bool) -> Void)?
@@ -144,6 +146,7 @@ final class GoobBarPlugin {
         case "size": onSize?(m.num("width") ?? 0, m.bool("shown") ?? true)
         case "gesture": onGesture?(m.str("item") ?? "", m.str("kind") ?? "", m.num("dx") ?? 0)
         case "press": onPress?(m.str("item") ?? "")
+        case "strip": onStrip?(m.str("item") ?? "", m.str("action") ?? "", m)
         case "seek": onSeek?(m.str("item") ?? "", m.num("fraction") ?? 0, m.str("phase") ?? "ended")
         case "touch": onTouch?(m.str("item") ?? "", m.str("phase") ?? "", m.num("x") ?? 0)
         case "visible": onVisible?(m.bool("visible") ?? true)

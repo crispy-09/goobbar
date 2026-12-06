@@ -42,9 +42,15 @@ plugin.settings = [
     choice("tap", "Tap on the Line", "pause", [("pause", "Play or Pause"), ("controls", "Show Controls"), ("none", "Nothing")], section: "Bar"),
     choice("hold", "Hold on the Line", "controls", [("controls", "Show Controls"), ("pause", "Play or Pause"), ("none", "Nothing")], section: "Bar"),
     toggle("swipe", "Swipe for Next and Previous", true, section: "Bar"),
+    toggle("lineLike", "Like Button Beside the Line", false, section: "Bar"),
     toggle("queue", "Up Next", true, section: "Controls"),
+    toggle("queueEdit", "Edit Up Next", true, section: "Controls"),
+    toggle("like", "Like Button", true, section: "Controls"),
+    toggle("volume", "Volume", true, section: "Controls"),
     toggle("speed", "Playback Speed", true, section: "Controls"),
     toggle("chooser", "Choose the Source", true, section: "Controls"),
+    toggle("preferMusic", "Music Players Before Others", true, section: "Sources"),
+    toggle("rememberSource", "Remember the Chosen Source", true, section: "Sources"),
 ]
 var opts: JSON = [:]
 func on(_ k: String) -> Bool { (opts[k] as? Bool) ?? (plugin.settings.first { $0.str("key") == k }?.bool("default") ?? false) }
@@ -66,6 +72,9 @@ final class Source {
     var playing: Bool { state?.str("playback") == "playing" }
     var lastActive: Double { state?.num("lastActive") ?? 0 }
     var rate: Double { state?.num("rate") ?? 1 }
+    /// `state.track.liked`, when the source has `like` and knows it.
+    var liked: Bool? { capabilities.contains("like") ? track?.bool("liked") : nil }
+    var volume: Double? { capabilities.contains("volume") ? state?.num("volume") : nil }
     var duration: Double? { track?.num("duration") }
 
     /// The contract's clock, with its clamping rules: a positionAt in the future is taken as now.
@@ -101,14 +110,21 @@ final class Source {
 
 var sources: [String: Source] = [:]
 var shownId: String?
-/// The user's choice in the source chooser: shown while it is connected, whatever else plays.
-var pinnedId: String?
+/// The user's choice in the source chooser: shown while it is connected, whatever else plays. With "Remember the
+/// Chosen Source" it is kept (in this plugin's own preferences) and holds again when that source comes back.
+var pinnedId: String? = on("rememberSource") ? UserDefaults.standard.string(forKey: "pinnedSource") : nil {
+    didSet { if on("rememberSource") { UserDefaults.standard.set(pinnedId, forKey: "pinnedSource") } }
+}
 
-/// The user's choice first; then the newest `lastActive` that is playing; then the newest with a track at all.
+/// The user's choice first; then, with "Music Players Before Others", a music player (`library`, `streaming`)
+/// that is playing before anything else that is (the `system` source, where browsers' sound shows up); then the
+/// newest `lastActive` that is playing; then the newest with a track at all.
 func chooseSource() -> Source? {
     if let p = pinnedId, let s = sources[p], s.connected { return s }
     let live = sources.values.filter { $0.connected && $0.track != nil }
-    if let p = live.filter(\.playing).max(by: { $0.lastActive < $1.lastActive }) { return p }
+    let playing = live.filter(\.playing)
+    if on("preferMusic"), let p = playing.filter({ ["library", "streaming"].contains($0.kind) }).max(by: { $0.lastActive < $1.lastActive }) { return p }
+    if let p = playing.max(by: { $0.lastActive < $1.lastActive }) { return p }
     return live.max(by: { $0.lastActive < $1.lastActive })
 }
 var connectedSources: [Source] { sources.values.filter(\.connected).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
@@ -126,7 +142,12 @@ var pendingSlide: (String, Date)?
 var pausedSince: Date?
 /// The controls were opened by "While paused: Controls" (they stay while paused, and close on play).
 var pausedControls = false
-var queuePage = 0
+/// Bumped when an edit of Up Next failed, so the host redraws the strip from the source's queue even if the
+/// cells look the same as before the finger moved them.
+var stripRevision = 0
+/// The volume the finger left the slider at, until the source's state catches up.
+var volumeShown: Double?
+var lastVolumeSent = 0.0
 var regionWidth = 988.0
 var visible = true
 var lastSent: [JSON] = []
@@ -197,9 +218,18 @@ func button(_ id: String, symbol: String, enabled: Bool = true, size: Double = 1
     ["kind": "button", "id": id, "symbol": symbol, "enabled": enabled, "size": size]
 }
 
+/// The like button: an outline heart, or a filled one in the accent when the song is liked.
+func likeButton(_ s: Source) -> JSON? {
+    guard let l = s.liked else { return nil }
+    var b = button("like", symbol: l ? "heart.fill" : "heart")
+    if l { b["color"] = accent }
+    return b
+}
+
 /// The pill on the right of the controls: speed, up next, the source; only what the source and the settings allow.
 func extras(_ s: Source) -> JSON? {
     var items: [JSON] = []
+    if on("like"), let b = likeButton(s) { items.append(b) }
     if on("speed"), s.capabilities.contains("rate") {
         let r = s.rate
         let t = (r * 100).rounded() == 100 ? "1×" : String(format: "%g×", (r * 100).rounded() / 100)
@@ -240,32 +270,40 @@ func describe() -> [JSON] {
         } else {
             items.append(["kind": "text", "id": "live", "width": "flex", "runs": titleRuns(s, dim: true), "gap": 12])
         }
+        if on("volume"), let v = s.volume {
+            let sym = v < 0.01 ? "speaker.slash.fill" : v < 0.34 ? "speaker.wave.1.fill" : v < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
+            items.append(["kind": "group", "id": "vol", "style": "pill", "gap": 12, "items": [
+                ["kind": "symbol", "id": "volicon", "name": sym, "size": 11, "width": 26],
+                ["kind": "progress", "id": "volume", "style": "bar", "width": 84, "value": volumeShown ?? v, "seekable": true, "color": accent, "gap": 2],
+                ["kind": "spacer", "id": "volend", "width": 10, "gap": 0],
+            ]])
+        }
         if let e = extras(s) { items.append(e) }
         return items
 
     case .queue:
         items.append(["kind": "group", "id": "back", "style": "pill", "items": [button("close", symbol: "chevron.left")], "gap": 10])
         let upcoming = upcomingItems(s)
-        let per = max(1, Int((regionWidth - 30 - 52 - 40) / 158))
-        let pages = max(1, (upcoming.count + per - 1) / per)
-        queuePage = min(queuePage, pages - 1)
-        for (k, e) in upcoming.dropFirst(queuePage * per).prefix(per).enumerated() {
-            items.append(["kind": "button", "id": "q\(e.index)", "title": e.item.str("title") ?? "", "subtitle": e.item.str("artist") ?? "",
-                          "style": "pill", "width": 150, "gap": k == 0 ? 10 : 8, "gestures": ["drag"]])
-        }
-        if upcoming.isEmpty { items.append(["kind": "text", "id": "empty", "text": "Nothing after this song", "align": "left", "width": "flex", "alpha": 0.6, "gap": 12]) }
-        else if pages > 1 {
-            items.append(["kind": "spacer", "id": "fill", "width": "flex"])
-            items.append(["kind": "text", "id": "page", "text": "\(queuePage + 1)/\(pages)", "size": 11, "weight": "medium", "alpha": 0.6])
+        if upcoming.isEmpty {
+            items.append(["kind": "text", "id": "empty", "text": "Nothing after this song", "align": "left", "width": "flex", "alpha": 0.6, "gap": 12])
+        } else {
+            // the host scrolls it, flings it, and (with queueEdit) lets a hold move a song or drop it in the bin;
+            // a swipe right at the start shows Clear
+            let cells: [JSON] = upcoming.map { ["id": "\($0.index)", "title": $0.item.str("title") ?? "", "subtitle": $0.item.str("artist") ?? ""] }
+            items.append(["kind": "strip", "id": "upnext", "width": "flex", "gap": 10, "cells": cells, "revision": stripRevision,
+                          "edit": on("queueEdit") && s.capabilities.contains("queueEdit")])
         }
         return items
 
     case .sources:
         items.append(["kind": "group", "id": "back", "style": "pill", "items": [button("close", symbol: "chevron.left")], "gap": 10])
+        // "Automatic" first: the newest that plays (music players first, with that setting); then each source
+        items.append(["kind": "button", "id": "srcauto", "title": "Automatic", "subtitle": "Whatever plays", "style": "pill", "width": 130,
+                      "selected": pinnedId == nil, "gap": 10])
         for (k, o) in connectedSources.enumerated() {
             let what = o.track == nil ? "Nothing loaded" : o.playing ? "Playing" : "Paused"
             items.append(["kind": "button", "id": "src\(k)", "title": o.name, "subtitle": what, "style": "pill", "width": 150,
-                          "selected": o.id == s.id, "gap": k == 0 ? 10 : 8])
+                          "selected": o.id == pinnedId, "gap": 8])
         }
         return items
 
@@ -303,10 +341,12 @@ func describe() -> [JSON] {
     }
     var gestures = ["tap", "hold"]
     if on("swipe") { gestures.append("drag") }
+    let lineLike = on("lineLike") ? likeButton(s) : nil
     var line: JSON = ["kind": "text", "id": "line", "width": "flex", "align": pick("align") == "left" ? "left" : "center",
                       "transition": lineTransition, "runs": runs, "gestures": gestures, "alpha": s.playing ? 1 : 0.8, "gap": 10]
     if timed, var c = s.clock { c["offset"] = s.lyricOffset; line["clock"] = c }
     items.append(line)
+    if var b = lineLike { b["gap"] = 4; b["alpha"] = s.liked == true ? 1 : 0.6; items.append(b) }
     if on("progress"), s.duration != nil {
         items.append(["kind": "progress", "id": "pos", "style": "line", "clock": clock, "hidden": !s.playing, "color": accent])
     }
@@ -412,9 +452,12 @@ func command(_ type: String, _ extra: JSON = [:], to id: String? = nil) {
     var m = extra; m["type"] = type
     plugin.topicRequest("media", to: id, m) { r in
         if r.str("type") == "error", let msg = r.str("message") {
+            // an edit that failed may have been drawn already: redraw the strip from the source's queue
+            if type.hasSuffix("QueueItem") || type == "clearQueue" { stripRevision += 1 }
             if r.str("code") == "stale" { plugin.topicRequest("media", to: id, ["type": "getQueue", "offset": 0, "limit": 200]) { q in
                 if q.str("type") == "queue" { sources[id]?.queue = q; refresh() } } }
             plugin.toast(msg)
+            refresh()
         }
     }
 }
@@ -422,7 +465,6 @@ func command(_ type: String, _ extra: JSON = [:], to id: String? = nil) {
 func setMode(_ m: Mode, for seconds: Double) {
     mode = m
     modeUntil = Date().addingTimeInterval(seconds)
-    if m == .queue { queuePage = 0 }
     refresh()
 }
 func bump() { if mode == .controls { modeUntil = Date().addingTimeInterval(8) } else if mode != .line { modeUntil = Date().addingTimeInterval(15) } }
@@ -446,9 +488,31 @@ plugin.onGesture = { item, kind, dx in
         guard on("swipe") else { return }
         if dx < -60 { pendingSlide = ("slideLeft", Date()); command("next") }
         else if dx > 60 { pendingSlide = ("slideRight", Date()); command("previous") }
-    case (_, "dragEnded") where item.hasPrefix("q"):
-        bump()
-        if dx < -40 { queuePage += 1; refresh() } else if dx > 40 { queuePage = max(0, queuePage - 1); refresh() }
+    default: break
+    }
+}
+plugin.onStrip = { item, action, e in
+    bump()
+    guard item == "upnext", let s = sources[shownId ?? ""] else { return }
+    switch action {
+    case "clear": command("clearQueue"); return
+    case "interact": return                                // the finger is on it: bump() above keeps it open
+    default: break
+    }
+    // a cell's id is its item's index in the whole queue
+    guard let cell = e.str("cell"), let index = Int(cell) else { return }
+    let upcoming = upcomingItems(s)
+    let itemId = upcoming.first { $0.index == index }?.item.str("id") ?? ""
+    switch action {
+    case "tap":
+        command("playQueueItem", ["index": index, "itemId": itemId])
+        setMode(.line, for: 0)
+    case "remove":
+        command("removeQueueItem", ["index": index, "itemId": itemId])
+    case "move":
+        // `to` is a place among the cells, which start right after the playing item
+        guard let to = e.num("to").map(Int.init), let first = upcoming.first?.index else { return }
+        command("moveQueueItem", ["index": index, "itemId": itemId, "to": first + to])
     default: break
     }
 }
@@ -459,6 +523,9 @@ plugin.onPress = { item in
     case "prev": command("previous")
     case "play": command("togglePlay")
     case "next": command("next")
+    case "like":
+        guard let l = s.liked else { return }
+        command("setLiked", ["liked": !l, "trackId": s.trackId ?? ""])
     case "speed":
         let steps = [1.0, 1.25, 1.5, 1.75, 2]
         command("setRate", ["rate": steps.first { $0 > s.rate + 0.01 } ?? steps[0]])
@@ -469,6 +536,10 @@ plugin.onPress = { item in
         if item.hasPrefix("q"), let i = Int(item.dropFirst()), let it = upcomingItems(s).first(where: { $0.index == i }) {
             command("playQueueItem", ["index": i, "itemId": it.item.str("id") ?? ""])
             setMode(.line, for: 0)
+        } else if item == "srcauto" {
+            pinnedId = nil
+            shownId = chooseSource()?.id
+            setMode(.line, for: 0)
         } else if item.hasPrefix("src"), let k = Int(item.dropFirst(3)), connectedSources.indices.contains(k) {
             pinnedId = connectedSources[k].id
             shownId = chooseSource()?.id
@@ -476,8 +547,16 @@ plugin.onPress = { item in
         }
     }
 }
-plugin.onSeek = { _, fraction, phase in
+plugin.onSeek = { item, fraction, phase in
     bump()
+    if item == "volume" {
+        // as the finger moves, at most 10 a second; the last one when it lets go
+        let v = max(0, min(1, fraction)), now = Date().timeIntervalSince1970
+        volumeShown = v
+        if phase == "ended" || now - lastVolumeSent > 0.1 { lastVolumeSent = now; command("setVolume", ["volume": (v * 100).rounded() / 100]) }
+        if phase != "moved" { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { volumeShown = nil; refresh() } }
+        return
+    }
     guard phase == "ended", let d = sources[shownId ?? ""]?.duration else { return }
     command("seek", ["position": max(0, min(1, fraction)) * d])
 }
@@ -497,7 +576,8 @@ plugin.onPublishers = { topic, list in
         sources[id] = s
     }
     for (id, s) in sources where !ids.contains(id) { s.connected = false; s.state = nil; s.lyrics = nil; s.queue = nil }
-    if let p = pinnedId, !(sources[p]?.connected ?? false) { pinnedId = nil }
+    // without "Remember", a choice lasts only while that source is there
+    if !on("rememberSource"), let p = pinnedId, !(sources[p]?.connected ?? false) { pinnedId = nil }
     shownId = chooseSource()?.id
     refresh()
 }
@@ -507,7 +587,11 @@ plugin.onTopic = { topic, from, msg in
     sources[from] = s
     switch msg.str("type") {
     case "levels":
-        if from == shownId { Visualiser.shared.levels(msg.list("bands")?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? []) }
+        if from == shownId, let bands = msg.list("bands")?.compactMap({ ($0 as? NSNumber)?.doubleValue }), (8...64).contains(bands.count) {
+            // `at` is when this sound reaches the output; it is heard outputLatency later (the contract's "Sound levels")
+            let heard = (msg.num("at") ?? nowMs()) + (s.state?.num("outputLatency") ?? 0) * 1000
+            Visualiser.shared.levels(bands, at: heard)
+        }
         return
     case "state":
         let wasTrack = s.trackId
@@ -523,13 +607,16 @@ plugin.onTopic = { topic, from, msg in
     refresh()
 }
 plugin.onSettings = { values in
+    let remembered = on("rememberSource")
     opts = values
+    if remembered != on("rememberSource") { UserDefaults.standard.set(on("rememberSource") ? pinnedId : nil, forKey: "pinnedSource") }
     let wantLevels = pick("visualiser") != "off"
     let topics = wantLevels ? ["media", "media.levels"] : ["media"]
     if topics != plugin.topics {
         plugin.topics = topics
         plugin.request(["type": "subscribe", "topics": topics])
     }
+    shownId = chooseSource()?.id
     lineKey = ""; refresh()
 }
 plugin.onTheme = { t in
@@ -569,15 +656,31 @@ final class Visualiser {
         }
     }
 
-    func reset() { contexts = [:]; surfaces = [:]; asked = []; current = []; target = []; timer?.invalidate(); timer = nil; drewEmpty = true }
+    func reset() { contexts = [:]; surfaces = [:]; asked = []; current = []; target = []; pending = []; timer?.invalidate(); timer = nil; drewEmpty = true }
 
     /// Frames are drawn as levels arrive (about 30 a second), so there is no timer of its own while music plays;
     /// the timer only lets the bars fall when the levels stop coming.
-    func levels(_ bands: [Double]) {
+    /// Levels waiting for the moment they are heard (a source with output latency sends them ahead of the sound).
+    private var pending: [(at: Double, bands: [Double])] = []
+    func levels(_ bands: [Double], at: Double) {
+        if at <= nowMs() + 16 { show(bands); return }
+        pending.append((at, bands))
+        if pending.count > 120 { pending.removeFirst(pending.count - 120) }   // 4 s of levels at most
+        update()
+    }
+    private func show(_ bands: [Double]) {
         target = bands
         lastLevels = Date()
         if item != nil, visible, plugin.connected { frame() }
         update()
+    }
+    /// Takes the newest pending levels that are due.
+    private func due() {
+        let now = nowMs()
+        guard let k = pending.lastIndex(where: { $0.at <= now }) else { return }
+        let b = pending[k].bands
+        pending.removeFirst(k + 1)
+        target = b; lastLevels = Date()
     }
 
     func released(_ item: String, _ b: Int) { surfaces[item]?.free.insert(b) }
@@ -585,9 +688,9 @@ final class Visualiser {
     /// Starts or stops the drawing timer (30 a second while something moves).
     func update() {
         let fresh = Date().timeIntervalSince(lastLevels) < 0.15
-        let want = item != nil && visible && plugin.connected && !fresh && !drewEmpty
+        let want = item != nil && visible && plugin.connected && ((!fresh && !drewEmpty) || !pending.isEmpty)
         if want, timer == nil {
-            let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame(); self?.update() }
+            let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.due(); self?.frame(); self?.update() }
             RunLoop.main.add(t, forMode: .common)
             timer = t
         } else if !want, let t = timer { t.invalidate(); timer = nil }

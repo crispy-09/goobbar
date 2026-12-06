@@ -35,6 +35,8 @@ enum Limits {
     static let symbolSize = 24.0
     /// Fast path: pixels a side (the whole bar at 2 px a point, and twice its height), surfaces per plugin.
     static let surfaceWidth = 2000, surfaceHeight = 120, surfacesPerPlugin = 4
+    /// Cells in a `strip` (each counted as part of its one item; text cut to 100 bytes a line).
+    static let stripCells = 200
     /// Settings a plugin may declare.
     static let settings = 32
 }
@@ -49,7 +51,7 @@ struct DescriptionCleaner {
         return c.list(items, level: 1)
     }
 
-    private static let kinds: Set<String> = ["text", "symbol", "image", "button", "group", "progress", "time", "surface", "spacer"]
+    private static let kinds: Set<String> = ["text", "symbol", "image", "button", "group", "progress", "time", "surface", "strip", "spacer"]
     private static let gestureNames: Set<String> = ["tap", "hold", "drag", "raw"]
 
     private mutating func list(_ items: [JSON], level: Int) -> [JSON] {
@@ -121,6 +123,15 @@ struct DescriptionCleaner {
             if let b = s.bool("seekable") { o["seekable"] = b }
         case "time":
             if let c = Self.clock(s.obj("clock")) { o["clock"] = c }
+        case "strip":
+            o["cells"] = s.objs("cells").prefix(Limits.stripCells).map { c -> JSON in
+                var x: JSON = ["id": capped(c.str("id") ?? "", 64), "title": capped(c.str("title") ?? "", 100)]
+                if let t = c.str("subtitle") { x["subtitle"] = capped(t, 100) }
+                return x
+            }
+            if let e = s.bool("edit") { o["edit"] = e }
+            if let t = s.str("clearTitle") { o["clearTitle"] = capped(t, 20) }
+            if let r = s.num("revision", in: 0...1e9) { o["revision"] = r }
         case "surface":
             if let v = s.num("pixelWidth", in: 0...4000) { o["pixelWidth"] = v }
             if let v = s.num("pixelHeight", in: 0...120) { o["pixelHeight"] = v }
@@ -226,9 +237,11 @@ enum SourceCleaner {
         return m
     }
 
-    /// `levels` (proposed, docs/contract-feedback.md): at most 64 bands, each 0–1.
+    /// `levels` (contract, "Sound levels"): 8 to 64 bands, each 0–1. More than 64 are cut; fewer than 8 make the
+    /// message unusable (`bands` taken out, and the bridge drops it).
     static func levels(_ m: JSON) -> JSON {
         var m = m
+        guard (m.list("bands")?.count ?? 0) >= 8 else { m["bands"] = nil; return m }
         let bands = (m.list("bands") ?? []).prefix(64).map { v -> Double in
             guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return 0 }
             return min(1, max(0, n.doubleValue))

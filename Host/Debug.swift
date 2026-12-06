@@ -17,6 +17,9 @@
 //   clockjump                    what a wake or a clock jump does: getState to every source
 //   set <plugin> <key> <value>   what a plugin setting's item in the menu does (true/false for a switch)
 //   theme                        the suite theme as read, to debug.out
+//   touch <plugin> <item> <x1> <x2> <holdMs> <moveMs>
+//                                a finger on a strip: down at x1, still for holdMs, then to x2 over moveMs, and up
+//                                (a tap: x1 x1 0 0; a hold and drag: x1 x2 700 600; a fling: x1 x2 0 80)
 //
 // <plugin> is a plugin id, or `media` for dev.goob.bar.media.
 import AppKit
@@ -73,6 +76,20 @@ enum DebugHooks {
                 v.emit(["type": "seek", "item": v.id, "fraction": f, "phase": "ended"])
             }
             write("ok")
+        case "touch":
+            guard w.count >= 4, let v = find(w[1], w[2]) as? StripItem else { write("no such strip"); return }
+            let n = w[3].split(separator: " ").compactMap { Double($0) }
+            guard n.count == 4 else { write("touch <plugin> <item> <x1> <x2> <holdMs> <moveMs>"); return }
+            let (x1, x2, hold, move) = (CGFloat(n[0]), CGFloat(n[1]), n[2] / 1000, n[3] / 1000)
+            v.began(x1)
+            let steps = max(1, Int(move * 60))
+            for k in 1...steps {
+                DispatchQueue.main.asyncAfter(deadline: .now() + hold + move * Double(k) / Double(steps)) {
+                    v.moved(x1 + (x2 - x1) * CGFloat(k) / CGFloat(steps))
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold + move + 0.02) { v.ended(cancelled: false) }
+            write("ok")
         case "toast": bar?.toast(w.dropFirst().joined(separator: " "), symbol: nil, seconds: 3); write("ok")
         case "stamp": write(String(format: "%.0f", Date().timeIntervalSince1970 * 1000))
         case "approve", "deny", "revoke", "startagain":
@@ -111,6 +128,8 @@ enum DebugHooks {
                     if let t = v as? TimeItem { line += " time=\(t.label.stringValue)" }
                     if let p = v as? ProgressItem { line += String(format: " fraction=%.3f", p.fraction) }
                     if let i = v as? ImageItem { line += " image=\(i.image.image != nil)" }
+                    if let st = v as? StripItem { line += String(format: " offset=%.0f pull=%.0f coast=%.0f lifted=\(st.lifted.map(String.init) ?? "-") cells=", st.offset, st.pull, st.coastV) + st.cells.map(\.title).joined(separator: "|") }
+                    if let b = v as? ButtonItem { line += " symbol=\(b.spec.str("symbol") ?? "-") color=\(b.spec.str("color") ?? "-") title=\(b.spec.str("title") ?? "-") selected=\(b.spec.bool("selected") ?? false)" }
                     s += line + "\n"
                     if let g = v as? GroupItem { items(g.children, indent + "  ") }
                 }

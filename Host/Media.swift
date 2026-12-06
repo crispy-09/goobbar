@@ -243,6 +243,7 @@ final class MediaBridge {
         }
         guard l.welcomed, let type = m.str("type"), ["state", "queue", "lyrics", "levels"].contains(type) else { return }
         if type == "levels" {
+            guard m.list("bands") != nil else { return }
             // not kept (it is stale in a moment), and only for plugins that asked for `media.levels`
             for s in PluginHost.shared.sessions where s.greeted && s.topics.contains("media.levels") {
                 s.conn.sendLatest("media/\(l.id)/levels", ["type": "topic", "topic": "media", "from": l.id, "msg": m])
@@ -295,7 +296,7 @@ final class MediaBridge {
     }
 
     /// What the host subscribes to at a source: `state`, `queue` and `lyrics` as far as its capabilities go, and
-    /// `levels` (a proposed addition, docs/contract-feedback.md) only while some plugin reads `media.levels`, so a
+    /// `levels` (the contract's "Sound levels") only while some plugin reads `media.levels`, so a
     /// source works out sound levels only while something shows them.
     private func topics(for l: SourceLink) -> [String] {
         var t = ["state"] + ["queue", "lyrics"].filter { l.capabilities.contains($0) }

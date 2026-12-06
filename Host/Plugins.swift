@@ -70,6 +70,8 @@ final class PluginSession {
     private var images: [String: (img: NSImage, bytes: Int, used: Date)] = [:]
     private let decoder = DispatchQueue(label: "goob.images", qos: .utility)
     private var decodesWaiting = 0
+    // toast budget (a token bucket, Limits.toast…; full at the start)
+    private var toastTokens = Double.infinity, toastAt = Date()
     // topic request budget (token buckets)
     private var requestTokens = Limits.topicRequestBurst, replyByteTokens = Limits.topicReplyByteBurst
     private var budgetAt = Date()
@@ -126,8 +128,18 @@ final class PluginSession {
         case "toast":
             guard grants.contains("toast") else { error(m, "denied", "Not allowed to show messages"); return }
             guard let text = m.str("text") else { error(m, "invalid", "text is missing"); return }
-            host?.bar?.toast(capped(text, Limits.textBytes), symbol: m.str("symbol").map { capped($0, 64) },
-                             seconds: m.num("seconds", in: 1...15) ?? 3, wide: region == nil)
+            // each plugin its own few toasts (Limits); another plugin's message is said to be its, by the name
+            // from its signature, and only GoobBar's own plugins without a region have the whole bar for one
+            let first = isFirstParty(pluginId)
+            let now = Date()
+            toastTokens = min(first ? Limits.toastBurstFirstParty : Limits.toastBurstThirdParty,
+                              toastTokens + now.timeIntervalSince(toastAt) / (first ? Limits.toastEveryFirstParty : Limits.toastEveryThirdParty))
+            toastAt = now
+            guard toastTokens >= 1 else { error(m, "busy", "Too many messages; wait a moment"); return }
+            toastTokens -= 1
+            let body = capped(text, Limits.textBytes)
+            host?.bar?.toast(first ? body : "\(verifiedName): \(body)", symbol: m.str("symbol").map { capped($0, 64) },
+                             seconds: m.num("seconds", in: 1...15) ?? 3, wide: first && region == nil)
             reply(m, ["type": "ok"])
         case "subscribe":
             guard let list = m.list("topics") as? [String], list.count <= 16 else { error(m, "invalid", "topics must be a list of names"); return }

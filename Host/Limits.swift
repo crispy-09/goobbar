@@ -39,6 +39,9 @@ enum Limits {
     static let stripCells = 200
     /// Settings a plugin may declare.
     static let settings = 32
+    /// Toasts a plugin may show: a burst, then one every so many seconds (GoobBar's own plugins; others).
+    static let toastBurstFirstParty = 6.0, toastEveryFirstParty = 1.0
+    static let toastBurstThirdParty = 2.0, toastEveryThirdParty = 10.0
 }
 
 /// Cleans one plugin's description (`render` items, or the region after an `update` was merged into it).

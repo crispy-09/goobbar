@@ -452,6 +452,22 @@ else
 fi
 expect "hook dump | grep -q 'audioOnMain=0'" "no Core Audio call was made on the main thread"
 
+print "== 20: toasts: a third-party plugin's are named as its own, few, and never across the whole bar; none covers a takeover's guard"
+hook grant dev.goob.probe toast on > /dev/null; hook takeoverforget > /dev/null
+"$B/GoobProbe" abuse toast > "$H/ta.log" 2>&1; sleep 0.2
+d=$(hook dump)
+expect "grep -q 'TOASTS ok=2 busy=4' '$H/ta.log'" "six toasts at once from a third-party plugin: two shown, the rest turned down (busy)"
+expect "print -r -- \"\$d\" | grep -q 'toast=\"dev.goob.probe (not signed by a developer): toast 2\" toastShown=true wide=false'" "its toast is named from its signature and isn't across the whole bar, though it has no region of its own"
+sleep 4.5
+"$B/GoobProbe" banner normal 20 hold > "$H/tb.log" 2>&1 & TB=$!
+waitfor "$H/tb.log" "takeover normal: true"; sleep 0.4
+"$B/GoobProbeFirstParty" abuse toast > "$H/tf.log" 2>&1; sleep 0.2
+d=$(hook dump | grep '^toast=')
+tx=$(print -r -- "$d" | sed -n 's/.*toastFrame=(\([0-9.]*\),.*/\1/p'); gx=$(print -r -- "$d" | sed -n 's/.*guardFrame=(\([0-9.]*\), [0-9.]*, \([0-9.]*\),.*/\1 + \2/p')
+expect "grep -q 'TOASTS ok=6 busy=0' '$H/tf.log'" "GoobBar's own plugins may show a few more"
+expect "print -r -- \"\$d\" | grep -q 'toast=\"toast 6\" toastShown=true wide=false .*guardAbove=true' && (( tx >= $gx ))" "during a takeover even a first-party toast without a region stays beside the host's ✕ and signed name, drawn under them (toast at $tx, guard ends at $gx)"
+kill $TB 2>/dev/null; sleep 4
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

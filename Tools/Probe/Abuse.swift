@@ -50,6 +50,7 @@ func runAbuse(_ c: String) {
             case "fdflood": fdflood(a)
             case "takeover": takeoverAbuse(a)
             case "ask": askAbuse(a)
+            case "toast": toastAbuse(a)
             default: say("unknown case \(c)"); exit(2)
             }
             finish()
@@ -203,4 +204,16 @@ private func askAbuse(_ a: Asker) {
     a.wait(11)
     let after = a.ask(["type": "ask", "prompt": "and again", "seconds": 60])
     check(after.str("code") == "busy", "within 30 s of being turned down, asking is refused (\(after.str("message") ?? "?"))")
+}
+
+// MARK: toast
+
+/// Six toasts at once from a plugin without a region: how many the host showed and how many it turned down.
+private func toastAbuse(_ a: Asker) {
+    var ok = 0, busy = 0
+    for i in 1...6 {
+        let r = a.ask(["type": "toast", "text": "toast \(i)", "seconds": 4])
+        if r.str("type") == "ok" { ok += 1 } else if r.str("code") == "busy" { busy += 1 }
+    }
+    say("TOASTS ok=\(ok) busy=\(busy)")
 }

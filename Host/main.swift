@@ -83,7 +83,9 @@ final class BarView: NSView {
         toastLabel.lineBreakMode = .byTruncatingTail
         toastLabel.alignment = .center
         toastView.addSubview(toastLabel)
-        addSubview(toastView)
+        // in the content, over the regions and the strip but under a takeover's guard (✕ and the signed name,
+        // added above everything when a takeover starts), which nothing a plugin causes may cover
+        content.addSubview(toastView)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -270,8 +272,10 @@ final class BarView: NSView {
     private(set) var wideToast = false
 
     /// `wide`: across the whole bar, edge to edge, over the strip (which is hidden for the while) and every region;
-    /// otherwise over the main region.
+    /// otherwise over the main region. During a takeover a toast is never wide: it goes over the holder's region,
+    /// beside the host's guard.
     func toast(_ text: String, symbol: String?, seconds: Double, wide: Bool = false) {
+        let wide = wide && Takeover.shared.holder == nil
         let a = NSMutableAttributedString()
         if let symbol, let img = bakedSymbol(symbol, 13) {
             let att = NSTextAttachment(); att.image = img
@@ -289,8 +293,12 @@ final class BarView: NSView {
         let under = wide ? PluginHost.shared.sessions.map(\.view).filter { $0.superview != nil && !$0.isHidden } : region.map { [$0] } ?? []
         for u in underToast where !under.contains(where: { $0 === u }) { u.alphaValue = 1 }
         underToast = under
-        let whole = content.convert(NSRect(x: Self.edge, y: 0, width: content.bounds.width - 2 * Self.edge, height: content.bounds.height), to: self)
-        let f = wide ? whole : region.map { content.convert($0.frame, to: self) } ?? whole
+        var whole = NSRect(x: Self.edge, y: 0, width: content.bounds.width - 2 * Self.edge, height: content.bounds.height)
+        if takeoverGuard.superview != nil {                     // (no region shown: still beside the guard)
+            let gx = takeoverGuard.frame.maxX + Self.between
+            whole = NSRect(x: gx, y: 0, width: max(0, whole.maxX - gx), height: whole.height)
+        }
+        let f = wide ? whole : region.map(\.frame) ?? whole
         if wide != wideToast {
             wideToast = wide
             Motion.animating { layoutRegions() }
@@ -321,6 +329,14 @@ final class BarView: NSView {
             })
         }
     }
+
+    #if GOOB_DEBUG_HOOKS
+    /// For the dump: the toast up now (or last), where it is, and whether the takeover guard is drawn over it.
+    var debugToast: String {
+        let i = content.subviews.firstIndex { $0 === toastView } ?? -1, g = content.subviews.firstIndex { $0 === takeoverGuard }
+        return "toast=\"\(toastLabel.stringValue)\" toastShown=\(!toastView.isHidden && toastTimer?.isValid == true) wide=\(wideToast) toastFrame=\(toastView.frame) guardFrame=\(takeoverGuard.superview != nil ? takeoverGuard.frame : .zero) guardAbove=\(g.map { $0 > i } ?? true)"
+    }
+    #endif
 
     /// A plugin's question (`ask`), across the whole bar above everything: the host's own view (Ask.swift), with
     /// the question, or the reply being typed.

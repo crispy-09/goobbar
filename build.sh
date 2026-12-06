@@ -77,10 +77,13 @@ if [[ $TOOLS == 1 ]]; then
   # the probe twice: ad hoc as a third-party plugin, and with the team's identity under a first-party id nothing
   # else uses yet (so the host admits it with every grant, for the hostile tests)
   cp "$OUT/GoobProbe.new" "$OUT/GoobProbeFirstParty"
+  cp "$OUT/GoobProbe.new" "$OUT/GoobProbeConsumer"
   codesign --force --identifier dev.goob.probe -s - "$OUT/GoobProbe.new" >/dev/null
   codesign --force --options runtime --identifier dev.goob.bar.visualizer -s "$SIGN" "$OUT/GoobProbeFirstParty" >/dev/null
+  # and as a media source consumer (the host's identifier, with the App Group), for the test source's checks
+  codesign --force --options runtime --identifier dev.goob.bar -s "$SIGN" $ENT "$OUT/GoobProbeConsumer" >/dev/null
   mv -f "$OUT/GoobProbe.new" "$OUT/GoobProbe"
 fi
 rm -rf "$APP"; mv "$NEW" "$APP"
 mv -f "$OUT/GoobTestSource.new" "$OUT/GoobTestSource"
-echo "built: $APP and $OUT/GoobTestSource$([[ $TOOLS == 1 ]] && echo ", $OUT/GoobProbe, $OUT/GoobProbeFirstParty")"
+echo "built: $APP and $OUT/GoobTestSource$([[ $TOOLS == 1 ]] && echo ", $OUT/GoobProbe, $OUT/GoobProbeFirstParty, $OUT/GoobProbeConsumer")"

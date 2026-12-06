@@ -2,8 +2,10 @@
 // three made-up songs with a position that advances, synced lyrics with word timings, a queue and generated
 // artwork. Nothing makes a sound. It exists so GoobBar's media plugin can be built and tested before GoobMusic.
 //
-//   GoobTestSource [--paused] [--latency S] [--no-words] [--quiet] [--claim-id ID] [--hostile]
+//   GoobTestSource [--paused] [--latency S] [--no-words] [--quiet] [--queue N] [--claim-id ID] [--hostile] [--speaks N]
 //
+// --queue N makes the queue N items long (the three songs over and over), to exercise the 200-item window,
+// getQueue paging and playQueueItem.
 // --claim-id names another id in `welcome` than its descriptor has (the host must refuse it); --hostile sends
 // out-of-range numbers and over-long text in `state` and `lyrics` (the host must clean them, not crash).
 //
@@ -69,6 +71,12 @@ let tracks: [Track] = [
 // MARK: - The pretend player
 
 final class Player {
+    /// The queue, in play order: indices into `tracks`. The same song may appear more than once.
+    var queue: [Int] = {
+        let n = { if let i = args.firstIndex(of: "--queue"), i + 1 < args.count { return clampedInt(Double(args[i + 1]), 1, 10_000) ?? 3 }; return 3 }()
+        return (0..<n).map { $0 % tracks.count }
+    }()
+    /// Where in the queue we are.
     var index = 0
     var playing = !args.contains("--paused")
     var anchorPos = 0.0          // position at anchorAt
@@ -78,7 +86,7 @@ final class Player {
     var queueRevision = 1
     var onChange: ((Set<String>) -> Void)?
 
-    var track: Track { tracks[index] }
+    var track: Track { tracks[queue[index]] }
     var position: Double {
         let p = playing ? anchorPos + (nowMs() - anchorAt) / 1000 : anchorPos
         return min(max(0, p), track.duration)
@@ -90,7 +98,7 @@ final class Player {
     func pause() { guard playing else { return }; reanchor(position); playing = false; lastActive = nowMs(); onChange?(["state"]) }
     func seek(_ p: Double) { reanchor(p); lastActive = nowMs(); onChange?(["state"]) }
     func jump(_ i: Int) {
-        index = (i + tracks.count) % tracks.count
+        index = (i + queue.count) % queue.count
         reanchor(0); lastActive = nowMs()
         onChange?(["state", "lyrics", "queue"])
     }
@@ -129,9 +137,14 @@ func stateJSON() -> JSON {
             "lastActive": p.lastActive]
 }
 
-func queueJSON(offset: Int = 0, limit: Int = 200) -> JSON {
-    let items = tracks.enumerated().filter { $0.offset >= offset && $0.offset < offset + limit }.map { trackJSON($0.element) }
-    return ["type": "queue", "revision": player.queueRevision, "total": tracks.count, "offset": offset,
+/// The pushed `queue` event is a window: the whole queue when it has at most 200 items, else 200 items starting up to
+/// 50 before `current`. `getQueue` passes its own `offset` and `limit`. `current` is always an index in the whole queue.
+func queueJSON(offset: Int? = nil, limit: Int = 200) -> JSON {
+    let q = player.queue
+    let start = offset.map { min(max(0, $0), q.count) } ?? (q.count <= 200 ? 0 : max(0, min(player.index - 50, q.count - 200)))
+    let end = min(q.count, start + max(0, min(200, limit)))
+    let items = q[start..<end].map { trackJSON(tracks[$0]) }
+    return ["type": "queue", "revision": player.queueRevision, "total": q.count, "offset": start,
             "current": player.index, "items": items]
 }
 
@@ -176,7 +189,11 @@ func artwork(_ id: String, maxSize: Int) -> JSON? {
 
 // MARK: - Consumers
 
-let capabilities = ["play", "pause", "next", "previous", "seek", "queue", "lyrics", "artwork"]
+let capabilities = ["play", "pause", "next", "previous", "seek", "queue", "lyrics", "artwork", "playItems"]
+/// The protocol versions this source speaks. `--speaks N` pretends to speak only N while the descriptor still says
+/// [1] (an out-of-date descriptor), to test a consumer's handling of a `protocol` refusal.
+let supported: [Int] = { if let i = args.firstIndex(of: "--speaks"), i + 1 < args.count, let n = Int(args[i + 1]) { return [n] }; return [1] }()
+let descriptorProtocols = args.contains("--speaks") ? [1] : supported
 
 final class Consumer {
     let conn: LineConnection
@@ -203,18 +220,59 @@ final class Consumer {
     }
     func error(_ m: JSON, _ code: String, _ message: String) { reply(m, ["type": "error", "code": code, "message": message]) }
 
+    /// Hand-over with fixed data: items are matched to the three songs by `id` (only when `from` is this source),
+    /// else by title (ignoring case). Nothing is looked up later, so `pending` is always 0.
+    func playItems(_ m: JSON) {
+        let items = m.objs("items")
+        guard (m.list("items")?.count ?? 0) == items.count, (1...200).contains(items.count), items.allSatisfy({ $0.str("title") != nil }),
+              let start = clampedInt(m.num("start"), -1, Int(Int32.max)), items.indices.contains(start) else {
+            error(m, "invalid", "items (1 to 200, each with a title) and start are needed"); return
+        }
+        let ownIds = m.str("from") == sourceId
+        let match: [Int?] = items.map { it in
+            if ownIds, let id = it.str("id"), let k = tracks.firstIndex(where: { $0.id == id }) { return k }
+            return tracks.firstIndex { $0.title.lowercased() == it.str("title")!.lowercased() }
+        }
+        let found = match.compactMap { $0 }
+        guard !found.isEmpty else { error(m, "notFound", "None of these songs is in the test data"); return }
+        // start: the start item if found, else the next found after it, else the nearest found before it
+        let startedAt = match[start] != nil ? start
+            : (match.indices.first { $0 > start && match[$0] != nil } ?? match.indices.last { $0 < start && match[$0] != nil }!)
+        player.queue = found
+        player.queueRevision += 1
+        player.index = match[..<startedAt].compactMap { $0 }.count
+        player.seek(startedAt == start ? (m.num("position") ?? 0) : 0)
+        if m.bool("paused") == true { player.pause() } else { player.play() }
+        player.onChange?(["state", "queue", "lyrics"])
+        reply(m, ["type": "ok", "found": found.count, "missing": items.count - found.count, "pending": 0, "started": startedAt])
+    }
+
     func handle(_ m: JSON) {
         let type = m.str("type") ?? ""
         if !greeted {
             guard type == "hello" else { error(m, "protocol", "Say hello first"); conn.hangUp(); return }
-            let protos = (m.list("protocols") ?? []).compactMap { ($0 as? NSNumber)?.intValue }
-            guard protos.contains(1) else {
-                var e: JSON = ["type": "error", "code": "protocol", "message": "This source speaks protocol 1", "supported": [1]]
+            // a usable `protocols` list (non-empty, positive whole numbers) and a `consumer` with id and name
+            let list = m.list("protocols") ?? []
+            let protos = list.compactMap { v -> Int? in
+                guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue >= 1,
+                      n.doubleValue == n.doubleValue.rounded(), n.doubleValue < 1e6 else { return nil }
+                return n.intValue
+            }
+            guard !list.isEmpty, protos.count == list.count, let c = m.obj("consumer"), let cid = c.str("id"), c.str("name") != nil else {
+                error(m, "invalid", "hello needs a list of protocols and a consumer with id and name"); conn.hangUp(); return
+            }
+            // on macOS consumer.id is verified: it must be the identifier the signature check found
+            guard cid == who else {
+                error(m, "denied", "consumer.id isn't the identifier this program is signed with"); conn.hangUp(); return
+            }
+            guard let chosen = Set(protos).intersection(supported).max() else {
+                log("\(who) speaks \(protos), not \(supported): refused")
+                var e: JSON = ["type": "error", "code": "protocol", "message": "This source speaks protocol \(supported.map(String.init).joined(separator: ", "))", "supported": supported]
                 if let id = m["id"] { e["re"] = id }
                 conn.send(e); conn.hangUp(); return
             }
             greeted = true
-            reply(m, ["type": "welcome", "protocol": 1, "source": ["id": claimedId, "name": "Test source", "kind": "library"],
+            reply(m, ["type": "welcome", "protocol": chosen, "source": ["id": claimedId, "name": "Test source", "kind": "library"],
                       "capabilities": capabilities])
             log("\(who) said hello")
             return
@@ -239,12 +297,19 @@ final class Consumer {
             player.seek(p); reply(m, ["type": "ok"])
         case "getState": log("\(who) asked for the state"); reply(m, stateJSON())
         case "getQueue":
+            guard m["offset"] == nil || m.num("offset") != nil, m["limit"] == nil || m.num("limit") != nil else { error(m, "invalid", "offset and limit are numbers"); return }
             let off = clampedInt(m.num("offset"), 0, 1_000_000) ?? 0, lim = clampedInt(m.num("limit"), 0, 200) ?? 200
             reply(m, queueJSON(offset: off, limit: lim))
         case "playQueueItem":
-            guard let i = clampedInt(m.num("index"), -1, tracks.count), tracks.indices.contains(i) else { error(m, "invalid", "No such item"); return }
-            guard m.str("itemId") == tracks[i].id, clampedInt(m.num("revision"), -1, Int(Int32.max)) == player.queueRevision else { error(m, "stale", "The queue has changed"); return }
+            guard let i = clampedInt(m.num("index"), -1, Int(Int32.max)), let itemId = m.str("itemId"), let rev = m.num("revision") else {
+                error(m, "invalid", "index, itemId and revision are needed"); return
+            }
+            // stale when the queue has changed so that `index` no longer holds `itemId` (the contract's rule; a newer
+            // revision alone, with the item still in place, isn't stale). `revision` is only checked to be a number.
+            _ = rev
+            guard player.queue.indices.contains(i), tracks[player.queue[i]].id == itemId else { error(m, "stale", "The queue has changed"); return }
             player.jump(i); reply(m, ["type": "ok"])
+        case "playItems": playItems(m)
         case "getArtwork":
             guard let id = m.str("artworkId") else { error(m, "invalid", "artworkId is missing"); return }
             guard let a = artwork(id, maxSize: clampedInt(m.num("maxSize"), 32, 600) ?? 300) else { error(m, "notFound", "No such artwork"); return }
@@ -266,21 +331,30 @@ guard Trust.strict else {
     exit(2)
 }
 guard let run = GoobRuntime.folder() else { log("the Goob runtime folder isn't usable"); exit(2) }
-let lockPath = run.appendingPathComponent("\(sourceId).lock").path
-let sockName = "\(sourceId).sock"
+// files named by the key of the source id (the contract's "File names and the path limit")
+let key = GoobRuntime.key(sourceId)
+let lockPath = run.appendingPathComponent("\(key).lock").path
+let sockName = "\(key).sock"
 let sockPath = run.appendingPathComponent(sockName).path
-let descPath = run.appendingPathComponent("\(sourceId).json").path
+let descPath = run.appendingPathComponent("\(key).json").path
 
 let lockFd = open(lockPath, O_RDWR | O_CREAT, 0o600)
-guard lockFd >= 0, flock(lockFd, LOCK_EX | LOCK_NB) == 0 else { log("another copy is running"); exit(1) }
+guard lockFd >= 0, flock(lockFd, LOCK_EX | LOCK_NB) == 0 else {
+    // another copy, or another source whose id has the same key
+    let other = (try? Data(contentsOf: URL(fileURLWithPath: descPath))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? JSON }?.str("id")
+    if let other, other != sourceId { log("this source's id clashes with \(other) (same key \(key)); not serving") }
+    else { log("another copy is running") }
+    exit(1)
+}
+// with the lock, leftovers under this key are our own from an earlier run
 unlink(descPath)
 guard let listener = UnixSocket.listen(sockPath) else { log("can't listen (path too long?)"); exit(2) }
 
 func writeDescriptor() {
-    let d: JSON = ["contract": "goob.media-source", "protocol": 1, "id": sourceId, "name": "Test source", "kind": "library",
+    let d: JSON = ["contract": "goob.media-source", "protocols": descriptorProtocols, "id": sourceId, "name": "Test source", "kind": "library",
                    "socket": sockName, "pid": Int(getpid())]
     guard let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) else { return }
-    let tmp = descPath + ".tmp"
+    let tmp = run.appendingPathComponent("\(key).tmp").path
     FileManager.default.createFile(atPath: tmp, contents: data, attributes: [.posixPermissions: 0o600])
     rename(tmp, descPath)
 }
@@ -303,9 +377,13 @@ signal(SIGPIPE, SIG_IGN)
 UnixSocket.acceptLoop(listener) { fd in
     // checks before a single message is read
     guard let who = Trust.peer(of: fd, among: consumersAllowed) else {
+        let updated = Trust.updatedWhileRunning(fd, among: consumersAllowed)
         let d = Trust.describePeer(fd)
         close(fd)
-        DispatchQueue.main.async { log("refused a consumer: \(d?.identifier ?? "no readable signature")") }
+        DispatchQueue.main.async {
+            if let updated { log("refused \(updated): it was updated while it was running; quit and reopen it") }
+            else { log("refused a consumer: \(d?.identifier ?? "no readable signature")") }
+        }
         return
     }
     let conn = LineConnection(fd: fd, maxQueued: 64)       // a consumer more than 64 messages behind is dropped

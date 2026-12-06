@@ -21,6 +21,15 @@
 //     It needs to be admitted: build.sh signs a copy as dev.goob.bar.visualizer with the team's identity
 //     (build/GoobProbeFirstParty), a first-party id that nothing else uses yet.
 //
+//   GoobProbe consumer <case>
+//     Plays a media source consumer against the test source (dev.goob.testsource), to check the source side of the
+//     media source contract. It must be signed as a consumer the source allows (build.sh: build/GoobProbeConsumer,
+//     identifier dev.goob.bar with the App Group entitlement). Cases:
+//       noprotocols   hello without `protocols`         (expect invalid, closed)
+//       noconsumer    hello without `consumer`          (expect invalid, closed)
+//       wrongid       consumer.id another allowed app's (expect denied, closed)
+//       queue         a proper hello, then getQueue pages, playQueueItem (right, then stale), playItems
+//
 // Output goes to stdout, one line per event, with the time in ms.
 import Foundation
 
@@ -171,8 +180,57 @@ func hostileCase(_ c: String, _ r: Raw, seconds: Double) {
     }
 }
 
+func runConsumer(_ c: String) {
+    guard let run = GoobRuntime.folder() else { say("no runtime folder (signed with the entitlement?)"); exit(1) }
+    let path = run.appendingPathComponent(GoobRuntime.key("dev.goob.testsource") + ".sock").path
+    guard let fd = UnixSocket.connect(path) else { say("can't connect to \(path)"); exit(1) }
+    guard Trust.peer(of: fd, among: ["dev.goob.testsource"]) != nil else { say("not the test source"); exit(1) }
+    let conn = LineConnection(fd: fd)
+    var waiting: [Int: (JSON) -> Void] = [:]
+    var next = 1
+    func req(_ m: JSON, _ then: @escaping (JSON) -> Void = { _ in }) {
+        var b = m; b["id"] = next; waiting[next] = then; next += 1; conn.send(b)
+    }
+    func short(_ r: JSON) -> String {
+        var o = r; if var items = o["items"] as? [Any] { o["items"] = "\(items.count) items"; items = [] }
+        o["track"] = nil; o["can"] = nil
+        return String(data: (try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys])) ?? Data(), encoding: .utf8) ?? "?"
+    }
+    conn.start({ m in
+        if let re = (m["re"] as? NSNumber)?.intValue, let cb = waiting.removeValue(forKey: re) { say("reply: \(short(m))"); cb(m) }
+        else if m["re"] == nil, m.str("type") == "queue" { say("pushed queue: \(short(m))") }
+    }, ended: { say("the source closed the connection"); exit(0) })
+    let me = Trust.own?.identifier ?? "?"
+    switch c {
+    case "noprotocols": req(["type": "hello", "consumer": ["id": me, "name": "Probe"]])
+    case "noconsumer": req(["type": "hello", "protocols": [1]])
+    case "wrongid": req(["type": "hello", "protocols": [1], "consumer": ["id": "dev.gooblink.mac", "name": "Probe"]])
+    case "queue":
+        req(["type": "hello", "protocols": [1, 2], "consumer": ["id": me, "name": "Probe"]]) { _ in
+            req(["type": "getQueue", "offset": 0, "limit": 5]) { _ in
+            req(["type": "getQueue", "offset": 248, "limit": 200]) { q in
+                let rev = q.num("revision") ?? 0
+                let item = q.objs("items").first?.str("id") ?? ""
+                req(["type": "playQueueItem", "index": 248, "itemId": item, "revision": rev]) { _ in
+                req(["type": "playQueueItem", "index": 248, "itemId": item == "t-1" ? "t-2" : "t-1", "revision": rev]) { _ in
+                req(["type": "playQueueItem", "index": 248, "itemId": item, "revision": rev - 1]) { _ in
+                req(["type": "subscribe", "topics": ["queue"]]) { _ in
+                req(["type": "playItems", "items": [["title": "Unknown Song", "artist": "Nobody"], ["title": "second sample"],
+                                                    ["id": "t-3", "title": "renamed"], ["title": "Test Pattern"]],
+                     "from": "dev.goob.testsource", "start": 0, "position": 12, "paused": true]) { _ in
+                req(["type": "playItems", "items": [["title": "Nothing Like It"]], "start": 0]) { _ in
+                req(["type": "getQueue", "offset": 0, "limit": 200]) { _ in
+                req(["type": "getState"]) { s in say("state: \(s.str("playback") ?? "?") \(s.obj("track")?.str("title") ?? "?") at \(s.num("position") ?? -1)"); exit(0) }
+                } } } } } } } } }
+        }
+    default: say("unknown case \(c)"); exit(2)
+    }
+}
+
 if mode == "trust" {
     runTrust()
+} else if mode == "consumer" {
+    runConsumer(args.count > 2 ? args[2] : "queue")
 } else if mode == "hostile" {
     let c = args.count > 2 ? args[2] : "all"
     let seconds = args.count > 3 ? Double(args[3]) ?? 10 : 10
@@ -185,6 +243,6 @@ if mode == "trust" {
         }
     }
 } else {
-    print("GoobProbe trust | hostile <case> [seconds]"); exit(2)
+    print("GoobProbe trust | hostile <case> [seconds] | consumer <case>"); exit(2)
 }
 RunLoop.main.run()

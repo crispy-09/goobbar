@@ -8,6 +8,7 @@
 // Third-party plugins are matched against requirements the user approved (their designated requirement).
 import Foundation
 import Security
+import CryptoKit
 
 enum Trust {
     struct Identity { let identifier: String; let team: String? }
@@ -88,6 +89,22 @@ enum Trust {
         return SecCodeCheckValidity(code, [], req) == errSecSuccess
     }
 
+    /// When the peer check failed: the identifier the peer's program file on disk is signed with, if that is one of
+    /// `allowed` and signed by this program's own team. That is a Goob app whose file was replaced while it ran (an
+    /// update in place, a rebuild): macOS checks the running process against the new file and it no longer matches.
+    /// The connection is still refused; this only lets the user be told to restart it (media source contract,
+    /// "After an update, restart").
+    static func updatedWhileRunning(_ fd: Int32, among allowed: [String]) -> String? {
+        guard let team, let code = peerCode(fd) else { return nil }
+        var st: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &st) == errSecSuccess, let st else { return nil }
+        var dict: CFDictionary?
+        guard SecCodeCopySigningInformation(st, SecCSFlags(rawValue: kSecCSSigningInformation), &dict) == errSecSuccess,
+              let d = dict as? [String: Any], let id = d[kSecCodeInfoIdentifier as String] as? String,
+              allowed.contains(id), (d[kSecCodeInfoTeamIdentifier as String] as? String) == team else { return nil }
+        return id
+    }
+
     /// What the peer's signature says (for the "Other plugins" list). Nil when it has no readable signature.
     static func describePeer(_ fd: Int32) -> Description? {
         guard sameUser(fd), let code = peerCode(fd) else { return nil }
@@ -131,6 +148,23 @@ enum Trust {
 /// `containerURL(forSecurityApplicationGroupIdentifier:)`, which creates the container: creating the path with
 /// mkdir is refused (EPERM). Every program that uses it carries the application-groups entitlement.
 enum GoobRuntime {
+    /// A source's file names in the folder: the first 12 hex digits (lowercase) of the SHA-256 of its id's UTF-8
+    /// bytes (`dev.goob.music` → `91e8eccd5bd6`), so socket paths stay short whatever the id.
+    static func key(_ id: String) -> String {
+        SHA256.hash(data: Data(id.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// A valid source id: 1 to 128 bytes of A–Z a–z 0–9 . -
+    static func validId(_ id: String) -> Bool {
+        id.utf8.count >= 1 && id.utf8.count <= 128 && id.range(of: "^[A-Za-z0-9.-]+$", options: .regularExpression) != nil
+    }
+
+    /// Whether `id` is equal to or below (`<identifier>.…`) one of `identifiers`: a known source id, and the id a
+    /// program signed as that identifier may serve (contract check 3).
+    static func fits(_ id: String, _ identifiers: [String]) -> Bool {
+        identifiers.contains { id == $0 || id.hasPrefix($0 + ".") }
+    }
+
     static func folder() -> URL? {
         guard let team = Trust.team,
               let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "\(team).dev.goob") else { return nil }
@@ -139,9 +173,9 @@ enum GoobRuntime {
         if !fm.fileExists(atPath: run.path) {
             try? fm.createDirectory(at: run, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
-        // Found with another owner or wider permissions: not used (the contract's rule).
+        // Found as a symbolic link, with another owner or with wider permissions: not used (the contract's rule).
         var st = stat()
-        guard stat(run.path, &st) == 0, st.st_uid == getuid(), st.st_mode & 0o077 == 0 else { return nil }
+        guard lstat(run.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, st.st_uid == getuid(), st.st_mode & 0o077 == 0 else { return nil }
         return run
     }
 }

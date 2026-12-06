@@ -276,6 +276,16 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         nc.addObserver(self, selector: #selector(present), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(present), name: NSWorkspace.didWakeNotification, object: nil)
         nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in MediaBridge.shared.refreshStates("woke from sleep") }
+        // the display going dark (display sleep, the lid, the screen saver's lock): plugins are told they aren't
+        // seen, so clocks and the visualiser stop; when it comes back, and again when the screen is unlocked
+        // (the system's own bar shows over the lock screen), the bar is presented again and the states refreshed
+        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.screensSlept()
+        }
+        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.screensWoke("display woke") }
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.screensWoke("screen unlocked")
+        }
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(wallpaperChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
@@ -356,8 +366,17 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         sendVisible(false)
     }
 
-    private func sendVisible(_ v: Bool) {
-        for s in PluginHost.shared.sessions where s.greeted { s.conn.send(["type": "visible", "visible": v && !s.view.isHidden]) }
+    /// The display is asleep (screensDidSleep until screensDidWake).
+    var screensAsleep = false
+    func screensSlept() { screensAsleep = true; sendVisible(false) }
+    func screensWoke(_ why: String) {
+        screensAsleep = false
+        if presented || previewWindow != nil { present() }
+        MediaBridge.shared.refreshStates(why)
+    }
+
+    func sendVisible(_ v: Bool) {
+        for s in PluginHost.shared.sessions where s.greeted { s.conn.send(["type": "visible", "visible": v && !screensAsleep && !s.view.isHidden]) }
     }
 
     @objc func showOnBar() { yieldToLyricsBar = false; setBarHidden(false) }

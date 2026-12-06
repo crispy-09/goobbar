@@ -18,6 +18,7 @@
 //   set <plugin> <key> <value>   what a plugin setting's item in the menu does (true/false for a switch)
 //   theme                        the suite theme as read, to debug.out
 //   settings                     opens the settings window
+//   screens sleep|wake           runs what the display going to sleep and waking runs
 //   answer [text]                answers the open `ask` panel with text (none: cancels it)
 //   settingsjs <script>          runs a line of script in the settings page, its result to debug.out
 //   touch <plugin> <item> <x1> <x2> <holdMs> <moveMs>
@@ -94,6 +95,10 @@ enum DebugHooks {
             DispatchQueue.main.asyncAfter(deadline: .now() + hold + move + 0.02) { v.ended(cancelled: false) }
             write("ok")
         case "settings": SettingsWindow.shared.show(); write("ok")
+        case "screens":
+            // what the display sleeping and waking does, without sleeping it (display sleep locks this Mac)
+            let app = NSApp.delegate as? App; if w.count > 1, w[1] == "sleep" { app?.screensSlept() } else { app?.screensWoke("debug") }
+            write("ok")
         case "answer": AskPanel.shared.debugAnswer(w.count > 1 ? w.dropFirst().joined(separator: " ") : nil); write("ok")
         case "settingsjs":
             // runs a line of script in the settings page (to click its controls without a pointer)

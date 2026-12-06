@@ -612,12 +612,7 @@ plugin.onSettings = { values in
     let remembered = on("rememberSource")
     opts = values
     if remembered != on("rememberSource") { UserDefaults.standard.set(on("rememberSource") ? pinnedId : nil, forKey: "pinnedSource") }
-    let wantLevels = pick("visualiser") != "off"
-    let topics = wantLevels ? ["media", "media.levels"] : ["media"]
-    if topics != plugin.topics {
-        plugin.topics = topics
-        plugin.request(["type": "subscribe", "topics": topics])
-    }
+    syncTopics()
     shownId = chooseSource()?.id
     lineKey = ""; refresh()
 }
@@ -626,7 +621,16 @@ plugin.onTheme = { t in
     refresh()
 }
 plugin.onSize = { w, shown in regionWidth = w; visible = shown; Visualiser.shared.reset(); refresh() }
-plugin.onVisible = { v in visible = v; Visualiser.shared.update() }
+/// Sound levels only while a visualiser is on and the bar is seen (not while the display sleeps or another app
+/// has the bar), so the source stops sending them.
+func syncTopics() {
+    let topics = pick("visualiser") != "off" && visible ? ["media", "media.levels"] : ["media"]
+    if topics != plugin.topics {
+        plugin.topics = topics
+        plugin.request(["type": "subscribe", "topics": topics])
+    }
+}
+plugin.onVisible = { v in visible = v; syncTopics(); Visualiser.shared.update() }
 plugin.onReleased = { item, b in Visualiser.shared.released(item, b) }
 plugin.onWelcome = { _ in
     lastSent = []; lineKey = ""; lastTrackKey = ""; uploadedArt = []; artFor = [:]; artColour = [:]

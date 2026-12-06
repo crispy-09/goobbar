@@ -17,7 +17,8 @@ import Foundation
 final class GoobBarPlugin {
     let id: String, name: String, version: String
     /// The region to declare once welcomed (`min`, `ideal`, `max`, `priority`).
-    var region: JSON = ["min": 100, "ideal": 200, "max": 400, "priority": 50]
+    /// nil: no region of its own (a plugin that only takes the bar over now and then, `takeover`).
+    var region: JSON? = ["min": 100, "ideal": 200, "max": 400, "priority": 50]
     /// Topics to subscribe to once welcomed.
     var topics: [String] = []
 
@@ -44,6 +45,8 @@ final class GoobBarPlugin {
     var onTheme: ((JSON) -> Void)?
     /// Settings to declare once welcomed (see `settings` in docs/plugin-protocol.md).
     var settings: [JSON] = []
+    /// The bar was given back after `takeover`: `released`, `timeout` or `preempted` (a higher priority took it).
+    var onTakeoverEnded: ((_ reason: String) -> Void)?
     /// The host gave a fast-path buffer back.
     var onReleased: ((_ item: String, _ buffer: Int) -> Void)?
 
@@ -111,7 +114,7 @@ final class GoobBarPlugin {
                     self.connected = true
                     self.grants = Set((r.list("grants") as? [String]) ?? [])
                     self.onWelcome?(self.grants)
-                    self.request(["type": "declare", "region": self.region])
+                    if let r = self.region { self.request(["type": "declare", "region": r]) }
                     if !self.settings.isEmpty { self.request(["type": "settings", "items": self.settings]) }
                     if !self.topics.isEmpty { self.request(["type": "subscribe", "topics": self.topics]) }
                 }
@@ -143,6 +146,7 @@ final class GoobBarPlugin {
         switch m.str("type") {
         case "ping": if let id = m["id"] { send(["type": "ok", "re": id]) }
         case "bye": if launchedByHost { exit(0) }          // the host is quitting: no point trying to reconnect
+        case "takeoverEnded": onTakeoverEnded?(m.str("reason") ?? "")
         case "size": onSize?(m.num("width") ?? 0, m.bool("shown") ?? true)
         case "gesture": onGesture?(m.str("item") ?? "", m.str("kind") ?? "", m.num("dx") ?? 0)
         case "press": onPress?(m.str("item") ?? "")
@@ -219,6 +223,19 @@ final class GoobBarPlugin {
         var m: JSON = ["type": "toast", "text": text, "seconds": seconds]
         if let symbol { m["symbol"] = symbol }
         request(m)
+    }
+    /// The whole bar for up to `seconds` (`priority` "normal" up to 30 s, "high" up to 120 s); `done` gets whether
+    /// it was given (false: not granted, or someone with the same or a higher priority has it).
+    func takeover(seconds: Double, priority: String = "normal", _ done: ((Bool) -> Void)? = nil) {
+        request(["type": "takeover", "seconds": seconds, "priority": priority]) { done?($0.str("type") == "ok") }
+    }
+    func release() { send(["type": "release"]) }
+    /// A line of text from the user (a quick reply): the host shows `prompt` and a text field on screen. `done`
+    /// gets the text, or nil when the user cancelled (or it timed out, or another plugin is asking).
+    func ask(prompt: String, placeholder: String = "", text: String = "", seconds: Double = 120, _ done: @escaping (String?) -> Void) {
+        request(["type": "ask", "prompt": prompt, "placeholder": placeholder, "text": text, "seconds": seconds], timeout: seconds + 5) { r in
+            done(r.str("type") == "answer" ? r.str("text") : nil)
+        }
     }
     /// A request along a topic to one publisher (a media source); `reply` gets the source's reply message.
     func topicRequest(_ topic: String, to: String, _ msg: JSON, timeout: Double = 17, _ reply: ((JSON) -> Void)? = nil) {

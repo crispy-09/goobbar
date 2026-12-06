@@ -4,8 +4,8 @@ import AppKit
 import ImageIO
 
 /// First-party plugins, signed by the same team as the host.
-let firstPartyPlugins = ["dev.goob.bar.media", "dev.goob.bar.visualizer", "dev.gooblink.mac"]
-let allGrants = ["region", "toast", "takeover", "topic:media", "topic:media:command", "surface"]
+let firstPartyPlugins = ["dev.goob.bar.media", "dev.goob.bar.visualizer", "dev.goob.link", "dev.goob.link.bar", "dev.gooblink.mac"]
+let allGrants = ["region", "toast", "takeover", "ask", "topic:media", "topic:media:command", "surface"]
 /// What an approved third-party plugin may do until the user turns more on.
 let thirdPartyDefaultGrants = ["region", "surface"]
 
@@ -130,8 +130,11 @@ final class PluginSession {
                 self.replyByteTokens -= Double(((r["data"] as? String)?.utf8.count ?? 0) + 512)
                 self.reply(m, ["type": "topicReply", "msg": r])
             }
-        case "takeover": error(m, "unsupported", "Not in this version of GoobBar yet")
-        case "release": break
+        case "takeover": takeover(m)
+        case "release": if Takeover.shared.holder === self { Takeover.shared.end("released") }
+        case "ask":
+            guard grants.contains("ask") else { error(m, "denied", "Not allowed to ask for text"); return }
+            AskPanel.shared.ask(from: self, m)
         case "createSurface": createSurface(m)
         case "frame": frame(m)
         case "settings": declareSettings(m)
@@ -352,6 +355,18 @@ final class PluginSession {
         view.render(description)
     }
 
+    /// `takeover`: the whole bar for a while (docs/plugin-protocol.md, "Toasts and takeover").
+    private func takeover(_ m: JSON) {
+        guard grants.contains("takeover") else { error(m, "denied", "Not allowed to take the whole bar"); return }
+        let pri = m.str("priority") == "high" ? 1 : 0
+        let secs = m.num("seconds", in: 1...(pri == 1 ? 120 : 30)) ?? 8
+        if let h = Takeover.shared.holder, h !== self, Takeover.shared.priority >= pri {
+            error(m, "busy", "\(h.name) has the bar"); return
+        }
+        Takeover.shared.start(self, priority: pri, seconds: secs)
+        reply(m, ["type": "ok", "seconds": secs])
+    }
+
     func sendSize(width: CGFloat, shown: Bool) {
         if let s = sentSize, s.0 == width, s.1 == shown { return }
         sentSize = (width, shown)
@@ -511,6 +526,8 @@ final class PluginHost {
                 Launcher.shared.excuse(s.pluginId)
             }
             self.sessions.removeAll { $0 === s }
+            if Takeover.shared.holder === s { Takeover.shared.end("ended") }
+            AskPanel.shared.sessionEnded(s)
             s.view.stop()
             s.dropSurfaces()
             if s.topics.contains("media.levels") { s.topics = []; MediaBridge.shared.levelsInterestChanged() }
@@ -817,5 +834,31 @@ final class Launcher {
         case .badSignature: return badSignature[id] ?? "Not signed as expected"
         case .notRunning: return "Not running"
         }
+    }
+}
+
+/// Who has the whole bar (`takeover`), with what priority (0 normal: a banner; 1 high: a ringing call) and until
+/// when. One at a time: a higher priority takes it from a lower one (which is told `takeoverEnded`, `preempted`);
+/// an equal or lower one gets `busy`.
+final class Takeover {
+    static let shared = Takeover()
+    private(set) weak var holder: PluginSession?
+    private(set) var priority = 0
+    private var timer: Timer?
+
+    func start(_ s: PluginSession, priority: Int, seconds: Double) {
+        if let h = holder, h !== s { h.conn.send(["type": "takeoverEnded", "reason": "preempted"]) }
+        holder = s; self.priority = priority
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.end("timeout") }
+        PluginHost.shared.bar?.addRegion(s.view)
+        PluginHost.shared.bar?.layoutRegions()
+    }
+    /// Gives the bar back: the holder is told why (`released`, `timeout`, `ended` when it went away).
+    func end(_ reason: String) {
+        timer?.invalidate(); timer = nil
+        if let h = holder, reason != "ended" { h.conn.send(["type": "takeoverEnded", "reason": reason]) }
+        holder = nil; priority = 0
+        PluginHost.shared.bar?.layoutRegions()
     }
 }

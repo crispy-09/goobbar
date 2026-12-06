@@ -49,6 +49,11 @@ PLUG="$NEW/Contents/PlugIns/Media.goobplugin"
 mkdir -p "$NEW/Contents/MacOS" "$PLUG/Contents/MacOS"
 cp Resources/Host-Info.plist "$NEW/Contents/Info.plist"
 cp Resources/Media-Info.plist "$PLUG/Contents/Info.plist"
+# the settings window's page (the shared web UI, Settings/): rebuilt when node and GoobKit's packages are here,
+# else the copy in the repository is used
+mkdir -p "$NEW/Contents/Resources"
+if command -v node >/dev/null && [[ -d ../GoobKit/node_modules/vite ]]; then node Settings/build.mjs >/dev/null || { rm -rf "$NEW"; echo "settings page build failed" >&2; exit 1 }; fi
+cp Settings/settings.html "$NEW/Contents/Resources/settings.html"
 
 fail() { rm -rf "$NEW"; echo "build failed; $APP was left unchanged" >&2; exit 1 }
 swiftc $FLAGS $HOSTFLAGS $SHARED Host/*.swift -o "$NEW/Contents/MacOS/GoobBar" || fail

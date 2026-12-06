@@ -17,6 +17,9 @@
 //   clockjump                    what a wake or a clock jump does: getState to every source
 //   set <plugin> <key> <value>   what a plugin setting's item in the menu does (true/false for a switch)
 //   theme                        the suite theme as read, to debug.out
+//   settings                     opens the settings window
+//   answer [text]                answers the open `ask` panel with text (none: cancels it)
+//   settingsjs <script>          runs a line of script in the settings page, its result to debug.out
 //   touch <plugin> <item> <x1> <x2> <holdMs> <moveMs>
 //                                a finger on a strip: down at x1, still for holdMs, then to x2 over moveMs, and up
 //                                (a tap: x1 x1 0 0; a hold and drag: x1 x2 700 600; a fling: x1 x2 0 80)
@@ -90,6 +93,11 @@ enum DebugHooks {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + hold + move + 0.02) { v.ended(cancelled: false) }
             write("ok")
+        case "settings": SettingsWindow.shared.show(); write("ok")
+        case "answer": AskPanel.shared.debugAnswer(w.count > 1 ? w.dropFirst().joined(separator: " ") : nil); write("ok")
+        case "settingsjs":
+            // runs a line of script in the settings page (to click its controls without a pointer)
+            SettingsWindow.shared.run(w.dropFirst().joined(separator: " ")) { r in write(r) }
         case "toast": bar?.toast(w.dropFirst().joined(separator: " "), symbol: nil, seconds: 3); write("ok")
         case "stamp": write(String(format: "%.0f", Date().timeIntervalSince1970 * 1000))
         case "approve", "deny", "revoke", "startagain":
@@ -141,6 +149,8 @@ enum DebugHooks {
         }
         for e in Launcher.shared.available() { s += "launcher \(e.id): \(Launcher.shared.statusText(e.id))\n" }
         s += "problems=\(MediaBridge.shared.problems) refused=\(PluginHost.shared.refused.keys.sorted()) approved=\(cfg.approved.keys.sorted()) denied=\(cfg.denied)\n"
+        s += "login=\(SettingsWindow.loginStatus)\n"
+        s += "takeover=\(Takeover.shared.holder?.pluginId ?? "none") priority=\(Takeover.shared.priority) asking=\(AskPanel.shared.isAsking)\n"
         s += "folderProblem=\(MediaBridge.shared.folderProblem ?? "none") closedAtAccept=\(PluginHost.shared.closedAtAccept) sessions=\(PluginHost.shared.sessions.count)\n"
         for r in PluginHost.shared.waiting { s += "waiting \(r.signer): \(r.identifier)\(r.installed ? " (installed)" : "")\n" }
         for id in cfg.approved.keys.sorted() { s += "grants \(id)=\(grantsFor(id).sorted())\n" }

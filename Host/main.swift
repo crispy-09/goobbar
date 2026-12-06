@@ -83,13 +83,22 @@ final class BarView: NSView {
     /// Shares the width among the plugins (docs/plugin-protocol.md, "How the width is shared").
     func layoutRegions() {
         regions.removeAll { $0.superview == nil }
-        let live = PluginHost.shared.sessions.filter { $0.greeted && $0.region != nil }
+        let live = PluginHost.shared.sessions.filter { $0.greeted && ($0.region != nil || $0 === Takeover.shared.holder) }
         // the user's order first, then the order they connected in
         let ordered = live.sorted { a, b in
             let ia = cfg.order.firstIndex(of: a.pluginId) ?? Int.max, ib = cfg.order.firstIndex(of: b.pluginId) ?? Int.max
             return ia != ib ? ia < ib : a.connectedAt < b.connectedAt
         }
         let avail = barSize.width - 2 * Self.edge
+        // a takeover: its plugin alone, across the whole bar; everyone else is told it isn't shown meanwhile
+        if let t = Takeover.shared.holder, t.greeted {
+            let f = NSRect(x: Self.edge, y: 0, width: avail, height: barSize.height)
+            for s in live where s !== t { s.view.isHidden = true; s.sendSize(width: 0, shown: false) }
+            if t.view.frame != f { t.view.frame = f }
+            t.view.isHidden = false
+            t.sendSize(width: f.width, shown: true)
+            return
+        }
         var shown = ordered
         func room(_ list: [PluginSession]) -> Double { Double(avail - Self.between * CGFloat(max(0, list.count - 1))) }
         // 1. everyone gets min; drop the lowest priority (ties: the one placed last) until it fits
@@ -129,6 +138,11 @@ final class BarView: NSView {
                 s.view.isHidden = true
                 s.sendSize(width: 0, shown: false)
             }
+        }
+        // a plugin with no region of its own (one that only takes the bar over now and then) is hidden again
+        for s in PluginHost.shared.sessions where s.greeted && s.region == nil {
+            s.view.isHidden = true
+            s.sendSize(width: 0, shown: false)
         }
     }
 
@@ -213,9 +227,11 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
             exit(0)
         }
         PluginHost.shared.bar = view
-        PluginHost.shared.changed = { [weak self] in self?.updateStatusItem() }
-        MediaBridge.shared.changed = { [weak self] in self?.updateStatusItem() }
-        Launcher.shared.changed = { [weak self] in self?.updateStatusItem() }
+        PluginHost.shared.changed = { [weak self] in self?.updateStatusItem(); SettingsWindow.shared.push() }
+        MediaBridge.shared.changed = { [weak self] in self?.updateStatusItem(); SettingsWindow.shared.push() }
+        Launcher.shared.changed = { [weak self] in self?.updateStatusItem(); SettingsWindow.shared.push() }
+        SettingsWindow.shared.app = self
+        installMainMenu()
 
         if ProcessInfo.processInfo.environment["GOOBBAR_PREVIEW"] == "1" {
             let w = NSWindow(contentRect: NSRect(x: 200, y: 200, width: barSize.width, height: barSize.height),
@@ -249,11 +265,12 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         Launcher.shared.startAll()
         ThemeWatcher.shared.changed = { t in
             for s in PluginHost.shared.sessions where s.greeted { s.conn.send(t.json) }
+            SettingsWindow.shared.push()
         }
         ThemeWatcher.shared.start()
 
         NotificationCenter.default.addObserver(forName: ConfigStore.changed, object: nil, queue: .main) { [weak self] _ in
-            self?.wallpaperKey = ""; self?.refreshBackground(); self?.updateStatusItem()
+            self?.wallpaperKey = ""; self?.refreshBackground(); self?.updateStatusItem(); SettingsWindow.shared.push()
         }
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(present), name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -270,6 +287,25 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
             s.setEventHandler { NSApp.terminate(nil) }
             s.resume(); signalSources.append(s)
         }
+    }
+
+    /// An accessory app has no menu bar of its own, but the settings window still wants the usual keys
+    /// (Close, Quit, Copy and Paste in its fields), so a minimal main menu holds them.
+    func installMainMenu() {
+        let main = NSMenu()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",").target = self
+        appMenu.addItem(withTitle: "Quit GoobBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        main.addItem(withTitle: "GoobBar", action: nil, keyEquivalent: "").submenu = appMenu
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        main.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+        let win = NSMenu(title: "Window")
+        win.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        main.addItem(withTitle: "Window", action: nil, keyEquivalent: "").submenu = win
+        NSApp.mainMenu = main
     }
 
     func applicationWillTerminate(_ n: Notification) {
@@ -382,78 +418,13 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
                       action: #selector(toggleBarHidden), keyEquivalent: "").target = self
         }
         m.addItem(.separator())
-
-        let plugins = NSMenu()
-        let connected = PluginHost.shared.sessions.filter(\.greeted)
-        var ids: [String] = []
-        for e in Launcher.shared.available() where !ids.contains(e.id) { ids.append(e.id) }
-        for s in connected where !ids.contains(s.pluginId) { ids.append(s.pluginId) }
-        for id in cfg.approved.keys.sorted() where !ids.contains(id) { ids.append(id) }
-        for id in ids {
-            let name = connected.first { $0.pluginId == id }?.name ?? Launcher.shared.available().first { $0.id == id }?.name ?? id
-            let status = Launcher.shared.statusText(id)
-            let item = plugins.addItem(withTitle: "\(name): \(status)", action: nil, keyEquivalent: "")
-            item.state = cfg.pluginsOff.contains(id) ? .off : .on
-            item.submenu = pluginMenu(id, status: status)
+        // everything else is in the settings window (plugins, their settings, sources, background, login)
+        let waiting = PluginHost.shared.waiting.count
+        if waiting > 0 {
+            m.addItem(withTitle: "\(waiting) plugin\(waiting == 1 ? "" : "s") waiting to be allowed", action: nil, keyEquivalent: "").isEnabled = false
         }
-        if ids.isEmpty { plugins.addItem(withTitle: "None", action: nil, keyEquivalent: "").isEnabled = false }
-        let waiting = PluginHost.shared.waiting
-        if !waiting.isEmpty || !cfg.denied.isEmpty {
-            plugins.addItem(.separator())
-            plugins.addItem(withTitle: "Other plugins", action: nil, keyEquivalent: "").isEnabled = false
-            for r in waiting {
-                // headed by who signed it (from the certificate), not by what the plugin calls itself
-                let sub = NSMenu()
-                sub.addItem(withTitle: "Signed as \(r.identifier)", action: nil, keyEquivalent: "").isEnabled = false
-                let replaces = cfg.approved[r.identifier] != nil && cfg.approved[r.identifier] != r.requirement
-                if replaces {
-                    sub.addItem(withTitle: "A different program was allowed under this name before", action: nil, keyEquivalent: "").isEnabled = false
-                }
-                let allow = sub.addItem(withTitle: replaces ? "Allow Instead (replaces that approval and its permissions)" : "Allow",
-                                        action: #selector(approvePlugin(_:)), keyEquivalent: "")
-                allow.target = self; allow.representedObject = r.identifier; allow.isEnabled = r.requirement != nil
-                let deny = sub.addItem(withTitle: "Deny", action: #selector(denyPlugin(_:)), keyEquivalent: "")
-                deny.target = self; deny.representedObject = r.identifier
-                plugins.addItem(withTitle: "\(r.signer): waiting", action: nil, keyEquivalent: "").submenu = sub
-            }
-            for id in cfg.denied.sorted() {
-                let sub = NSMenu()
-                if PluginHost.shared.refused[id]?.requirement != nil {
-                    let allow = sub.addItem(withTitle: "Allow", action: #selector(approvePlugin(_:)), keyEquivalent: "")
-                    allow.target = self; allow.representedObject = id
-                }
-                let forget = sub.addItem(withTitle: "Forget (ask again next time)", action: #selector(forgetDenied(_:)), keyEquivalent: "")
-                forget.target = self; forget.representedObject = id
-                plugins.addItem(withTitle: "\(id), denied", action: nil, keyEquivalent: "").submenu = sub
-            }
-        }
-        m.addItem(withTitle: "Plugins", action: nil, keyEquivalent: "").submenu = plugins
-        // each running plugin's own settings, under its name (the media plugin's: "Now Playing")
-        for sess in connected where !sess.settings.isEmpty {
-            m.addItem(withTitle: sess.name, action: nil, keyEquivalent: "").submenu = settingsMenu(sess)
-        }
-
-        let sources = NSMenu()
-        let found = MediaBridge.shared.found
-        for id in found.keys.sorted() {
-            let link = MediaBridge.shared.links[id]
-            var title = found[id]?.name ?? id
-            if let p = MediaBridge.shared.problems[id] { title += " (\(p))" }
-            let i = sources.addItem(withTitle: title, action: #selector(toggleSource(_:)), keyEquivalent: "")
-            i.target = self; i.representedObject = id
-            i.state = cfg.sourceOn(id) ? .on : .off
-            if cfg.sourceOn(id) && !(link?.welcomed ?? false) { i.state = .mixed }
-        }
-        if let p = MediaBridge.shared.folderProblem { sources.addItem(withTitle: p, action: nil, keyEquivalent: "").isEnabled = false }
-        else if found.isEmpty { sources.addItem(withTitle: "None found", action: nil, keyEquivalent: "").isEnabled = false }
-        m.addItem(withTitle: "Music Sources", action: nil, keyEquivalent: "").submenu = sources
-
-        let bgMenu = NSMenu()
-        for (key, title) in [("wallpaper", "Blurred Wallpaper"), ("black", "Black")] {
-            let i = bgMenu.addItem(withTitle: title, action: #selector(setBackgroundStyle(_:)), keyEquivalent: "")
-            i.target = self; i.representedObject = key; i.state = cfg.background == key ? .on : .off
-        }
-        m.addItem(withTitle: "Background", action: nil, keyEquivalent: "").submenu = bgMenu
+        let st = m.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        st.target = self
         m.addItem(.separator())
         m.addItem(withTitle: "Quit GoobBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
@@ -526,6 +497,21 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         setPluginSetting(p[0], p[1], .string(p[2]))
     }
 
+    @objc func openSettings() { SettingsWindow.shared.show() }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // opening the app again (Finder, Spotlight) shows the settings: the way back when the menu bar icon is off
+        SettingsWindow.shared.show(); return false
+    }
+    func setPluginOn(_ id: String, _ on: Bool) {
+        if on {
+            ConfigStore.shared.c.pluginsOff.removeAll { $0 == id }
+            Launcher.shared.startAgain(id)
+        } else if !cfg.pluginsOff.contains(id) {
+            ConfigStore.shared.c.pluginsOff.append(id)
+            Launcher.shared.stop(id)
+            PluginHost.shared.disconnect(id)
+        }
+    }
     @objc func togglePlugin(_ i: NSMenuItem) {
         guard let id = i.representedObject as? String else { return }
         if cfg.pluginsOff.contains(id) {

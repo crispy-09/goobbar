@@ -28,7 +28,7 @@ let sourceId = "dev.goob.testsource" + (idSuffix.map { "." + $0 } ?? "")
 let sourceName = "Test source" + (idSuffix.map { " " + $0.uppercased() } ?? "")
 /// The consumers allowed (checked by signature), each with the name a refusal names it by: the source refuses
 /// before `hello`, so it has no name from the consumer itself (contract, "After an update, restart").
-let consumersAllowed = ["dev.goob.bar": "GoobBar", "dev.gooblink.mac": "GoobLink"]
+let consumersAllowed = ["dev.goob.bar": "GoobBar", "dev.goob.link": "GoobLink", "dev.gooblink.mac": "GoobLink (earlier Mac app)"]
 let claimedId: String = { if let i = CommandLine.arguments.firstIndex(of: "--claim-id"), i + 1 < CommandLine.arguments.count { return CommandLine.arguments[i + 1] }; return sourceId }()
 let hostile = CommandLine.arguments.contains("--hostile")
 let args = CommandLine.arguments

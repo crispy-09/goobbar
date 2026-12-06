@@ -596,6 +596,8 @@ plugin.onTopic = { topic, from, msg in
     case "state":
         let wasTrack = s.trackId
         s.state = msg
+        // any state but `playing` (buffering too) is silence, even if the final all-zero levels message was dropped
+        if !s.playing, s.id == shownId { Visualiser.shared.silence() }
         if s.trackId != wasTrack, s.lyrics?.str("trackId") != s.trackId { s.lyrics = nil }
     case "lyrics": s.lyrics = msg
     case "queue":
@@ -668,6 +670,7 @@ final class Visualiser {
         if pending.count > 120 { pending.removeFirst(pending.count - 120) }   // 4 s of levels at most
         update()
     }
+    func silence() { pending = []; target = []; update() }
     private func show(_ bands: [Double]) {
         target = bands
         lastLevels = Date()

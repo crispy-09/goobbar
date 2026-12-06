@@ -106,6 +106,18 @@ final class ThemeWatcher {
         return t
     }
 
+    /// What GoobKit's `followSuiteTheme` expects (the goobkit/theme Service's State), for the settings window,
+    /// which runs GoobKit's own palette code. Read only: `locked` is set, so the page never offers to change it.
+    func pageState() -> JSON {
+        let file = readJSON("theme.json") ?? [:]
+        let f: JSON = (file.num("version") ?? 1) > 1 ? [:] : file
+        var o: JSON = ["appearance": ["system", "light", "dark"].contains(f.str("appearance") ?? "") ? f.str("appearance")! : "system",
+                       "source": current.source, "custom": Self.hex(f.str("custom")) ?? "", "tint": f.bool("tint") ?? true,
+                       "seed": current.seed ?? "", "external": NSNull(), "locked": true, "error": "", "ready": true]
+        if current.source == "external", let e = readJSON("external.json") { o["external"] = e }
+        return o
+    }
+
     // MARK: colour
 
     static func hex(_ s: String?) -> String? {

@@ -7,6 +7,10 @@
 //     dev.goob.probe) to play a plugin from another developer. --pin sets the Team ID the host must have, as a
 //     fork of GoobBar would (a wrong one: the probe never connects).
 //
+//   GoobProbe banner [normal|high] [seconds] [ask]
+//     A plugin without a region that takes the whole bar over for [seconds] (as a notification banner would),
+//     optionally asks for a reply, and releases the bar after half the time.
+//
 //   GoobProbe hostile <case> [seconds]
 //     Speaks the protocol by hand (raw lines, so it can send what JSONSerialization won't) and sends what a broken
 //     or hostile plugin might. Cases:
@@ -90,6 +94,33 @@ func runTrust() {
     }
     p.onDisconnect = { say("disconnected") }
     p.onSize = { w, shown in say("size \(w) shown \(shown)") }
+    p.start()
+}
+
+// MARK: - banner: takeover and ask, as a notification plugin would use them
+
+/// `GoobProbe banner [normal|high] [seconds] [ask]`: no region of its own; takes the bar over with a banner,
+/// releases it after half the time (or is told it ended), and with `ask` asks for a reply first.
+func runBanner() {
+    let p = GoobBarPlugin(id: Trust.own?.identifier ?? "dev.goob.probe", name: "Probe Banner", version: "1")
+    p.region = nil
+    let pri = args.count > 2 ? args[2] : "normal", secs = args.count > 3 ? Double(args[3]) ?? 6 : 6
+    p.onWelcome = { g in
+        say("welcome, grants \(g.sorted())")
+        p.render([["kind": "symbol", "id": "s", "name": "bell.fill", "size": 14],
+                  ["kind": "text", "id": "t", "text": "Probe banner (\(pri))", "size": 15, "gap": 6]])
+        p.takeover(seconds: secs, priority: pri) { ok in
+            say("takeover \(pri): \(ok)")
+            guard ok else { return }
+            if args.contains("ask") {
+                p.ask(prompt: "Reply to the probe", placeholder: "Message") { t in say("answer: \(t.map { "\($0.utf8.count) bytes" } ?? "none")") }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + secs / 2) { say("releasing"); p.release() }
+        }
+    }
+    p.onTakeoverEnded = { r in say("takeover ended: \(r)") }
+    p.onSize = { w, shown in say("size \(w) shown \(shown)") }
+    p.onRefused = { c, m in say("refused: \(c): \(m)") }
     p.start()
 }
 
@@ -315,6 +346,8 @@ func runConsumer(_ c: String) {
 
 if mode == "trust" {
     runTrust()
+} else if mode == "banner" {
+    runBanner()
 } else if mode == "connflood" {
     connFlood(seconds: args.count > 2 ? Double(args[2]) ?? 10 : 10, rate: args.count > 3 ? Double(args[3]) : nil)
     exit(0)

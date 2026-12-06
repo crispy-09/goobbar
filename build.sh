@@ -1,11 +1,15 @@
 #!/bin/zsh
-# Builds GoobBar.app (the host, with the media plugin inside it) and GoobTestSource (a development tool).
-#   ./build.sh [out-dir]          → out-dir (default build/)/GoobBar.app and GoobTestSource
+# Builds GoobBar.app (the host, with the media plugin inside it) and the development tools GoobTestSource and
+# GoobProbe (Tools/).
+#   ./build.sh [out-dir]          → out-dir (default build/)/GoobBar.app, GoobTestSource, GoobProbe, GoobProbeFirstParty
 # Signing: GOOBBAR_SIGN_ID names a code-signing identity (SHA-1 or name). Without one everything is signed ad hoc,
 # and ad hoc builds check nobody, so they connect to nothing (by design: see docs/plugin-protocol.md, "Trust").
 # All three programs get the App Group entitlement `<TeamID>.dev.goob` (the media sources' runtime folder); the
 # Team ID is read from the identity's certificate at build time and never written into the repository.
-# RELEASE=1 leaves the test source out of the host's list of known sources.
+# The same Team ID is pinned into the plugin SDK (out-dir/GoobBarPin.swift, compiled with every SDK plugin): a
+# plugin checks the host against it, whatever its own signature.
+# RELEASE=1 leaves the test source out of the host's list of known sources and the debug hooks out of the host,
+# and builds no tools.
 set -euo pipefail
 cd "${0:A:h}"
 OUT="${1:-build}"
@@ -13,8 +17,28 @@ SIGN="${GOOBBAR_SIGN_ID:--}"
 mkdir -p "$OUT"
 FLAGS=(-O -swift-version 5)
 HOSTFLAGS=()
-[[ "${RELEASE:-0}" == 1 ]] || HOSTFLAGS=(-D GOOB_TEST_SOURCE)
+[[ "${RELEASE:-0}" == 1 ]] || HOSTFLAGS=(-D GOOB_TEST_SOURCE -D GOOB_DEBUG_HOOKS)
 SHARED=(Shared/*.swift)
+
+# the Team ID of the signing identity: sign a scratch copy of a tiny program once and read it back
+TEAM=""
+if [[ "$SIGN" != "-" ]]; then
+  TMP=$(mktemp -d)
+  echo 'print(0)' > "$TMP/p.swift"
+  swiftc "$TMP/p.swift" -o "$TMP/probe" 2>/dev/null
+  codesign --force -s "$SIGN" "$TMP/probe" 2>/dev/null
+  TEAM=$(codesign -dv "$TMP/probe" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+  rm -rf "$TMP"
+  [[ "$TEAM" =~ ^[A-Z0-9]{10}$ ]] || { echo "warning: no Team ID in that identity's certificate; nothing will connect" >&2; TEAM="" }
+fi
+PIN="$OUT/GoobBarPin.swift"
+if [[ -n "$TEAM" ]]; then
+  echo "// Written by build.sh: the Team ID GoobBar is signed with, pinned into the plugin SDK.
+let goobBarHostTeam: String? = \"$TEAM\"" > "$PIN"
+else
+  echo "// Written by build.sh: no Team ID (ad hoc build), so SDK plugins trust no host.
+let goobBarHostTeam: String? = nil" > "$PIN"
+fi
 
 APP="$OUT/GoobBar.app"
 NEW="$OUT/GoobBar.building.app"
@@ -26,18 +50,16 @@ cp Resources/Media-Info.plist "$PLUG/Contents/Info.plist"
 
 fail() { rm -rf "$NEW"; echo "build failed; $APP was left unchanged" >&2; exit 1 }
 swiftc $FLAGS $HOSTFLAGS $SHARED Host/*.swift -o "$NEW/Contents/MacOS/GoobBar" || fail
-swiftc $FLAGS $SHARED SDK/Swift/GoobBarPlugin.swift Plugins/Media/*.swift -o "$PLUG/Contents/MacOS/GoobBarMedia" || fail
+swiftc $FLAGS $SHARED SDK/Swift/GoobBarPlugin.swift "$PIN" Plugins/Media/*.swift -o "$PLUG/Contents/MacOS/GoobBarMedia" || fail
 swiftc $FLAGS $SHARED Tools/TestSource/*.swift -o "$OUT/GoobTestSource.new" || fail
+TOOLS=0
+if [[ "${RELEASE:-0}" != 1 ]]; then
+  swiftc $FLAGS $SHARED SDK/Swift/GoobBarPlugin.swift "$PIN" Tools/Probe/*.swift -o "$OUT/GoobProbe.new" || fail
+  TOOLS=1
+fi
 
 ENT=()
-if [[ "$SIGN" != "-" ]]; then
-  # the Team ID: sign a scratch copy once and read it back
-  TMP=$(mktemp -d)
-  cp "$OUT/GoobTestSource.new" "$TMP/probe"
-  codesign --force -s "$SIGN" "$TMP/probe" 2>/dev/null
-  TEAM=$(codesign -dv "$TMP/probe" 2>&1 | sed -n 's/^TeamIdentifier=//p')
-  rm -rf "$TMP"
-  if [[ "$TEAM" =~ ^[A-Z0-9]{10}$ ]]; then
+if [[ -n "$TEAM" ]]; then
     cat > "$OUT/goob.entitlements" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -46,14 +68,19 @@ if [[ "$SIGN" != "-" ]]; then
 </dict></plist>
 PLIST
     ENT=(--entitlements "$OUT/goob.entitlements")
-  else
-    echo "warning: no Team ID in that identity's certificate; nothing will connect" >&2
-  fi
 fi
 
 codesign --force --options runtime --identifier dev.goob.bar.media -s "$SIGN" $ENT "$PLUG" >/dev/null
 codesign --force --options runtime --identifier dev.goob.bar -s "$SIGN" $ENT "$NEW" >/dev/null
 codesign --force --options runtime --identifier dev.goob.testsource -s "$SIGN" $ENT "$OUT/GoobTestSource.new" >/dev/null
+if [[ $TOOLS == 1 ]]; then
+  # the probe twice: ad hoc as a third-party plugin, and with the team's identity under a first-party id nothing
+  # else uses yet (so the host admits it with every grant, for the hostile tests)
+  cp "$OUT/GoobProbe.new" "$OUT/GoobProbeFirstParty"
+  codesign --force --identifier dev.goob.probe -s - "$OUT/GoobProbe.new" >/dev/null
+  codesign --force --options runtime --identifier dev.goob.bar.visualizer -s "$SIGN" "$OUT/GoobProbeFirstParty" >/dev/null
+  mv -f "$OUT/GoobProbe.new" "$OUT/GoobProbe"
+fi
 rm -rf "$APP"; mv "$NEW" "$APP"
 mv -f "$OUT/GoobTestSource.new" "$OUT/GoobTestSource"
-echo "built: $APP and $OUT/GoobTestSource"
+echo "built: $APP and $OUT/GoobTestSource$([[ $TOOLS == 1 ]] && echo ", $OUT/GoobProbe, $OUT/GoobProbeFirstParty")"

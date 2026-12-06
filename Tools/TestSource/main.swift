@@ -2,7 +2,10 @@
 // three made-up songs with a position that advances, synced lyrics with word timings, a queue and generated
 // artwork. Nothing makes a sound. It exists so GoobBar's media plugin can be built and tested before GoobMusic.
 //
-//   GoobTestSource [--paused] [--latency S] [--no-words] [--quiet]
+//   GoobTestSource [--paused] [--latency S] [--no-words] [--quiet] [--claim-id ID] [--hostile]
+//
+// --claim-id names another id in `welcome` than its descriptor has (the host must refuse it); --hostile sends
+// out-of-range numbers and over-long text in `state` and `lyrics` (the host must clean them, not crash).
 //
 // It is a development tool: it isn't shipped inside GoobBar, and the host only knows its identifier in
 // development builds.
@@ -10,6 +13,8 @@ import AppKit
 
 let sourceId = "dev.goob.testsource"
 let consumersAllowed = ["dev.goob.bar", "dev.gooblink.mac"]
+let claimedId: String = { if let i = CommandLine.arguments.firstIndex(of: "--claim-id"), i + 1 < CommandLine.arguments.count { return CommandLine.arguments[i + 1] }; return sourceId }()
+let hostile = CommandLine.arguments.contains("--hostile")
 let args = CommandLine.arguments
 let quiet = args.contains("--quiet")
 func log(_ s: String) { if !quiet { FileHandle.standardError.write(("testsource: " + s + "\n").data(using: .utf8)!) } }
@@ -107,6 +112,16 @@ func trackJSON(_ t: Track) -> JSON {
 
 func stateJSON() -> JSON {
     let p = player
+    if hostile {
+        // what a broken source might send: a clock that overflows, -inf (the parser's reading of -1e400 is sent as
+        // a huge negative here), and a title far over the 300-byte cap
+        var t = trackJSON(p.track)
+        t["title"] = String(repeating: "Overlong title ", count: 2000)
+        t["duration"] = 1e300
+        return ["type": "state", "playback": "playing", "track": t, "position": 1e300, "positionAt": -1e300,
+                "rate": 1e300, "outputLatency": 1e300, "positionCoarse": false,
+                "can": ["play": false, "pause": true, "next": true, "previous": true, "seek": true], "lastActive": 1e300]
+    }
     return ["type": "state", "playback": p.playing ? "playing" : "paused", "track": trackJSON(p.track),
             "position": (p.position * 1000).rounded() / 1000, "positionAt": nowMs(), "positionCoarse": false,
             "outputLatency": p.latency, "rate": 1.0,
@@ -128,6 +143,12 @@ func lyricsJSON() -> JSON {
         if let e = l.end { o["end"] = e }
         if withWords { o["words"] = l.words.map { ["t": $0.t, "text": $0.text] } }
         return o
+    }
+    if hostile {
+        // a line far over the 300-byte cap, with words that add up to it, and times out of range
+        let words = (0..<600).map { ["t": Double($0) * 0.01, "text": "word "] as JSON }
+        let long: JSON = ["t": 0.0, "text": String(repeating: "word ", count: 600), "words": words, "end": 1e300]
+        return ["type": "lyrics", "trackId": t.id, "synced": true, "lines": [long] + ls, "credit": String(repeating: "c", count: 5000)]
     }
     return ["type": "lyrics", "trackId": t.id, "synced": true, "lines": ls, "credit": "GoobBar test data"]
 }
@@ -193,7 +214,7 @@ final class Consumer {
                 conn.send(e); conn.hangUp(); return
             }
             greeted = true
-            reply(m, ["type": "welcome", "protocol": 1, "source": ["id": sourceId, "name": "Test source", "kind": "library"],
+            reply(m, ["type": "welcome", "protocol": 1, "source": ["id": claimedId, "name": "Test source", "kind": "library"],
                       "capabilities": capabilities])
             log("\(who) said hello")
             return
@@ -216,17 +237,17 @@ final class Consumer {
         case "seek":
             guard let p = m.num("position") else { error(m, "invalid", "position is missing"); return }
             player.seek(p); reply(m, ["type": "ok"])
-        case "getState": reply(m, stateJSON())
+        case "getState": log("\(who) asked for the state"); reply(m, stateJSON())
         case "getQueue":
-            let off = Int(m.num("offset") ?? 0), lim = Int(min(200, m.num("limit") ?? 200))
-            reply(m, queueJSON(offset: max(0, off), limit: max(0, lim)))
+            let off = clampedInt(m.num("offset"), 0, 1_000_000) ?? 0, lim = clampedInt(m.num("limit"), 0, 200) ?? 200
+            reply(m, queueJSON(offset: off, limit: lim))
         case "playQueueItem":
-            guard let i = m.num("index").map(Int.init), tracks.indices.contains(i) else { error(m, "invalid", "No such item"); return }
-            guard m.str("itemId") == tracks[i].id, Int(m.num("revision") ?? -1) == player.queueRevision else { error(m, "stale", "The queue has changed"); return }
+            guard let i = clampedInt(m.num("index"), -1, tracks.count), tracks.indices.contains(i) else { error(m, "invalid", "No such item"); return }
+            guard m.str("itemId") == tracks[i].id, clampedInt(m.num("revision"), -1, Int(Int32.max)) == player.queueRevision else { error(m, "stale", "The queue has changed"); return }
             player.jump(i); reply(m, ["type": "ok"])
         case "getArtwork":
             guard let id = m.str("artworkId") else { error(m, "invalid", "artworkId is missing"); return }
-            guard let a = artwork(id, maxSize: Int(m.num("maxSize") ?? 300)) else { error(m, "notFound", "No such artwork"); return }
+            guard let a = artwork(id, maxSize: clampedInt(m.num("maxSize"), 32, 600) ?? 300) else { error(m, "notFound", "No such artwork"); return }
             reply(m, a)
         case "ping": reply(m, ["type": "ok"])
         default:

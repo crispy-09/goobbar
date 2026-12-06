@@ -14,6 +14,13 @@ import AppKit
 final class KeyCatcher: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    /// While a reply is typed the only key equivalents are the text view's editing ones (⌘A/C/V/X/Z, CatcherText);
+    /// every other one with ⌘ or ⌃ is swallowed here, so none reaches GoobBar's main menu (⌘Q would quit it, ⌘,
+    /// open the settings, ⌘W close a window) whatever has the focus in the window.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: e) { return true }
+        return !e.modifierFlags.intersection([.command, .control]).isEmpty
+    }
 }
 
 /// The text view in it: what is typed lives here (and is drawn on the bar, never on screen).
@@ -36,7 +43,7 @@ final class CatcherText: NSTextView {
         case ("a", false): selectAll(nil)
         case ("z", false): undoManager?.undo()
         case ("z", true): undoManager?.redo()
-        default: return super.performKeyEquivalent(with: e)
+        default: return true            // any other ⌘ key (⌘Q, ⌘W, ⌘,) is swallowed: it would reach GoobBar's menu
         }
         return true
     }

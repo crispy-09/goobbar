@@ -24,7 +24,7 @@
 //   type <text>                  types text into the reply line: key presses sent through the application to the
 //                                window that has the keyboard (not the window server: that the hardware keyboard
 //                                reaches that window is what `key=true front=true` in the dump says)
-//   key return|escape|delete|left|right|selectall|optreturn   one such key press
+//   key return|escape|delete|left|right|selectall|optreturn|cmdq|cmdcomma|cmdw   one such key press
 //   bar hide|show                the strip's Regular Touch Bar button (the bar handed back), and Show on the Touch Bar
 //   answer [text]                answers the open question with text outright (none: cancels it)
 //   takeoverclose                ✕ on the bar during a takeover (as the user would)
@@ -182,8 +182,9 @@ enum DebugHooks {
             let keys: [String: (String, UInt16, NSEvent.ModifierFlags)] = [
                 "return": ("\r", 36, []), "escape": ("\u{1b}", 53, []), "delete": ("\u{7f}", 51, []),
                 "left": (String(UnicodeScalar(NSLeftArrowFunctionKey)!), 123, fn), "right": (String(UnicodeScalar(NSRightArrowFunctionKey)!), 124, fn),
-                "selectall": ("a", 0, .command), "optreturn": ("\r", 36, .option)]
-            guard w.count > 1, let k = keys[w[1]] else { write("key return|escape|delete|left|right|selectall|optreturn"); return }
+                "selectall": ("a", 0, .command), "optreturn": ("\r", 36, .option),
+                "cmdq": ("q", 12, .command), "cmdcomma": (",", 43, .command), "cmdw": ("w", 13, .command)]
+            guard w.count > 1, let k = keys[w[1]] else { write("key return|escape|delete|left|right|selectall|optreturn|cmdq|cmdcomma|cmdw"); return }
             write(Ask.shared.debugKey(k.0, code: k.1, flags: k.2) ? "ok" : "not typing")
         case "takeoverclose": Takeover.shared.closeByUser(); write("ok")
         case "takeoverforget": Takeover.shared.debugForget(); write("ok")
@@ -244,7 +245,7 @@ enum DebugHooks {
         for e in Launcher.shared.available() { s += "launcher \(e.id): \(Launcher.shared.statusText(e.id))\n" }
         s += "problems=\(MediaBridge.shared.problems) refused=\(PluginHost.shared.refused.keys.sorted()) approved=\(cfg.approved.keys.sorted()) denied=\(cfg.denied)\n"
         s += "presented=\((NSApp.delegate as? App)?.presented ?? false) lockedAway=\((NSApp.delegate as? App)?.lockedAway ?? false) background=\(((NSApp.delegate as? App)?.wallpaperKey ?? "").prefix(60))\n"
-        s += "login=\(SettingsWindow.loginStatus) \(SettingsWindow.shared.debugCounts)\n"
+        s += "login=\(SettingsWindow.loginStatus) settingsOpen=\(SettingsWindow.shared.isOpen) \(SettingsWindow.shared.debugCounts)\n"
         s += "takeover=\(Takeover.shared.holder?.pluginId ?? "none") priority=\(Takeover.shared.priority) guard=\(bar?.takeoverGuard.superview != nil) guardLabel=\(bar?.takeoverGuard.label.stringValue ?? "") \(Ask.shared.debugState)\n"
         s += "\(bar?.strip.debugState ?? "") volume=\(String(format: "%.2f", Sys.volume)) muted=\(Sys.muted) brightness=\(String(format: "%.2f", Sys.brightness)) keyboard=\(KeyboardLight.available ? String(format: "%.2f", KeyboardLight.level) : "none")\n"
         s += "folderProblem=\(MediaBridge.shared.folderProblem ?? "none") closedAtAccept=\(PluginHost.shared.closedAtAccept) sessions=\(PluginHost.shared.sessions.count)\n"

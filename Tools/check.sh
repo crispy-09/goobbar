@@ -172,6 +172,13 @@ hook bar hide > /dev/null; sleep 0.4
 expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'asking=false askOnBar=false typing=false key=false'" "the bar handed back ends typing (cancelled)"
 hook bar show > /dev/null; sleep 0.4
 kill $RP 2>/dev/null
+# ⌘Q and the other menu keys don't reach GoobBar's menu while a reply is typed; only the editing ones work
+replybanner "$B/GoobProbeFirstParty"
+hook finger 900 > /dev/null; sleep 0.8; hook type "kept" > /dev/null
+hook key cmdq > /dev/null; hook key cmdcomma > /dev/null; hook key cmdw > /dev/null; sleep 0.5
+expect "alive && state | grep -q 'typing=true key=true .*typed=\"kept\"' && ! hook dump | grep -q 'settingsOpen=true'" "⌘Q, ⌘, and ⌘W while typing are swallowed: GoobBar keeps running and the line keeps the keyboard"
+hook key escape > /dev/null; sleep 0.4
+kill $RP 2>/dev/null
 hook grant dev.goob.probe ask off > /dev/null
 
 print "== 5: settings window"

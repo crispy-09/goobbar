@@ -18,9 +18,26 @@ Found while building GoobBar's host (a consumer) and its test source against [`m
 7. **`protocol` in the descriptor is one number.** Resolved: "Descriptor" and "Versions". The descriptor now carries `protocols`, a list; the source picks the highest shared version; with no overlap the consumer says which side needs updating. The host now reads only `protocols`.
 8. **The user's first switch.** Resolved: check 4, "First run, and sources added later". First-party sources start on, and only the user's choices are stored. GoobBar's config now stores `sourceChoices` and converts the old `sourcesOn` list.
 
-## Still open in the revised contract
+## Raised against the revision, settled by GoobKit c3c7807
 
-1. **What `revision` does in `playQueueItem`.** The table says `revision` is "the queue revision the consumer saw", but the only rule given is that the source replies `stale` when `index` no longer holds `itemId`. Taken literally, an older revision with the item still in place isn't stale, so `revision` has no effect. The test source follows the literal rule. The contract could either drop the field or say that a different revision is always `stale`.
-2. **The restart message's `<Name>` on the source side.** Check 2 runs before `hello`, so a source refusing a consumer has only the signing identifier, not `consumer.name`. The test source reports "refused dev.goob.bar: it was updated while it was running; quit and reopen it". The consumer side uses the descriptor's `name`. The contract could say that a source names the consumer by its identifier.
-3. **Names shown before any check.** "GoobBar needs updating to use <name>" and the restart message use the descriptor's `name`, which any program running as the user can write. It is plain text and capped at 100 bytes, so it can't do harm beyond a misleading label, but the contract could say to show the id as well, or to trust the name only after `welcome`.
-4. **"What has been tried" is out of date.** It still lists as untried the hashed file names, `protocols` in the descriptor, check 3, the restart message, and `getQueue`, `playQueueItem` and `playItems` at a source. GoobBar has now run all of these on macOS 27.2.1 with development signing, as listed in GoobBar's README ("Trust and stability", "Queue and hand-over at the test source"). Still untried: a consumer using the queue or `playItems`, and check 3's "doesn't match its signature" path (every allowed program serves only its own id, so nothing reaches it).
+1. **What `revision` does in `playQueueItem`.** Settled: "Requests from the consumer" now gives `playQueueItem` only `index` and `itemId`, and says the id is the whole test. The test source no longer asks for `revision` (a request without it used to get `invalid`).
+2. **The restart message's name on the source side.** Settled: check 2, "After an update, restart". A source uses the name it keeps beside each identifier on its allowlist. The test source keeps "GoobBar" and "GoobLink" there and logs "refused GoobBar: it was updated while it was running; quit and reopen it".
+3. **Names shown before any check.** Settled: "Descriptor", `name`. Until a connection has passed the checks, the name is only a label that a file in the folder claims, shown as plain text. GoobBar shows it that way.
+4. **"What has been tried" was out of date.** Settled: the section now lists what GoobBar ran. It names the second half of check 3, a key collision and a symbolic link in place of the folder as untried. GoobBar has since refused a symbolic link (the Music Sources menu says "The Goob runtime folder isn't usable …"), but hasn't tried the other two.
+
+## When macOS refuses a program changed on disk (a note for the contract)
+
+The contract says a program "whose file is replaced while it runs" is refused. Tried on macOS 27.2.1 with the test source, restarting the host each time so that it checked a fresh connection:
+
+| What happened to the running program's file | Code directory hash (CDHash) | Check 2 |
+| --- | --- | --- |
+| `codesign -f` with the same identity, identifier, options and entitlements (a new file, new inode) | unchanged | **passes** |
+| The same as above, with `--timestamp` added | unchanged | **passes** |
+| The identical build copied over it | unchanged | **passes** |
+| `codesign -f` with other options (`--options runtime,library`) | changed | refused: "Test source was updated while it was running; quit and reopen it" |
+| The same for the host, seen by the test source | changed | refused: "refused GoobBar: it was updated while it was running; quit and reopen it" |
+| A rebuild with changed code (first pass) | changed | refused |
+
+So what matters isn't the file being replaced but the **code directory** changing. `SecCodeCheckValidity` on a running process compares the hash the process was started with against the file on disk. A file that is re-signed the same way, or rebuilt to identical bytes, still matches, because the signature's CMS blob (certificate, timestamp) isn't part of the code directory. Anything that changes the code, the signing options, the identifier or the entitlements gives a new hash, and the process is refused until it restarts. That is why the second review couldn't reproduce the refusal with a plain `codesign -f`.
+
+**A reliable test** changes the code directory on purpose: re-sign the running program with an extra option (`--options runtime,library`), or rebuild it after a code change, then make the other side open a new connection. The contract could say "whose code changed on disk" instead of "whose file was replaced". Not tried: modifying the file in place (same inode) while it runs, which macOS may answer by killing the process when it next pages in code.

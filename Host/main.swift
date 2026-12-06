@@ -472,7 +472,10 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(wallpaperChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refreshBackground(); self?.view.strip.refresh() }
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refreshBackground() }
+        // the volume's symbol follows changes made elsewhere (the keyboard's keys), told by Core Audio, not polled
+        Sys.audioChanged = { [weak self] in self?.view.strip.refresh() }
+        Sys.watchAudio()
 
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)

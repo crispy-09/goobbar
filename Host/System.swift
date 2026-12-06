@@ -1,5 +1,5 @@
 // System.swift: the system's own levels for the bar's strip (SystemStrip.swift), as LyricsBar reads and sets them:
-// the output volume and mute (Core Audio, the default output device), the display's brightness (DisplayServices,
+// the output volume and mute (Core Audio, the default output device, read off the main thread and kept), the display's brightness (DisplayServices,
 // private) and the keyboard backlight (CoreBrightness, private, what Control Center uses). None needs a permission.
 // The private calls are looked up by name at run time: where one is missing its control does nothing (brightness)
 // or isn't offered (the keyboard light). Listed in docs/seam.md.
@@ -46,7 +46,28 @@ enum Sys {
     static var debugSent: Float?
     #endif
 
-    private static var outputDevice: AudioObjectID {
+    // Volume and mute are read through Core Audio on a queue of their own, never on the main thread (the bar is laid
+    // out often, and a HAL call can block on the audio server): the values are kept here, read once at the start,
+    // and again whenever the default output device, its volume or its mute changes (property listeners). Setting
+    // them goes through the same queue; the kept value changes at once.
+    private static let audio = DispatchQueue(label: "goob.audio", qos: .userInitiated)
+    private static var kept: (volume: Float, muted: Bool) = (0.5, false)
+    /// Called on the main thread when the volume or mute changed (here or elsewhere: the keyboard's keys).
+    static var audioChanged: () -> Void = {}
+    private static var watchedDevice = AudioObjectID(0)      // (on `audio`)
+    private static var started = false
+
+    #if GOOB_DEBUG_HOOKS
+    /// Core Audio calls made on the main thread (the checks: none).
+    static var debugOnMain = 0
+    #endif
+    private static func offMain() {
+        #if GOOB_DEBUG_HOOKS
+        if Thread.isMainThread { debugOnMain += 1 }
+        #endif
+    }
+    private static func readDevice() -> AudioObjectID {
+        offMain()
         var id = AudioObjectID(0), size = UInt32(MemoryLayout<AudioObjectID>.size)
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
                                               mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
@@ -56,31 +77,71 @@ enum Sys {
     private static func addr(_ sel: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
         .init(mSelector: sel, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
     }
-    static var volume: Float {
-        get {
-            var v: Float32 = 0, size = UInt32(MemoryLayout<Float32>.size)
-            var a = addr(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
-            AudioObjectGetPropertyData(outputDevice, &a, 0, nil, &size, &v)
-            return v
+    private static let deviceListener: AudioObjectPropertyListenerBlock = { _, _ in reread() }
+    /// (on `audio`) follows the default output device: listens to the new one's volume and mute instead.
+    private static func follow() {
+        let d = readDevice()
+        guard d != watchedDevice else { return }
+        for sel in [kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyMute] where watchedDevice != 0 {
+            var a = addr(sel); AudioObjectRemovePropertyListenerBlock(watchedDevice, &a, audio, deviceListener)
         }
+        watchedDevice = d
+        for sel in [kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyMute] where d != 0 {
+            var a = addr(sel); AudioObjectAddPropertyListenerBlock(d, &a, audio, deviceListener)
+        }
+    }
+    /// (on `audio`) reads the values and hands them to the main thread.
+    private static func reread() {
+        offMain()
+        let d = watchedDevice
+        var v: Float32 = 0, size = UInt32(MemoryLayout<Float32>.size)
+        var a = addr(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
+        AudioObjectGetPropertyData(d, &a, 0, nil, &size, &v)
+        var m: UInt32 = 0; size = UInt32(MemoryLayout<UInt32>.size)
+        var b = addr(kAudioDevicePropertyMute)
+        AudioObjectGetPropertyData(d, &b, 0, nil, &size, &m)
+        DispatchQueue.main.async {
+            guard kept.volume != v || kept.muted != (m != 0) else { return }
+            kept = (v, m != 0); audioChanged()
+        }
+    }
+    /// Starts following the output (once, from the main thread at launch).
+    static func watchAudio() {
+        guard !started else { return }
+        started = true
+        audio.async {
+            var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                               mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, audio) { _, _ in follow(); reread() }
+            follow(); reread()
+        }
+    }
+
+    static var volume: Float {
+        get { kept.volume }
         set {
-            var v = Float32(max(0, min(1, newValue)))
-            var a = addr(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
-            AudioObjectSetPropertyData(outputDevice, &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &v)
-            if v > 0 && muted { muted = false }
+            let v = Float32(max(0, min(1, newValue.isFinite ? newValue : 0)))
+            let unmute = v > 0 && kept.muted
+            kept = (v, unmute ? false : kept.muted)
+            audio.async {
+                offMain()
+                var x = v
+                var a = addr(kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
+                AudioObjectSetPropertyData(watchedDevice, &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &x)
+                if unmute { var m: UInt32 = 0; var b = addr(kAudioDevicePropertyMute); AudioObjectSetPropertyData(watchedDevice, &b, 0, nil, UInt32(MemoryLayout<UInt32>.size), &m) }
+            }
         }
     }
     static var muted: Bool {
-        get {
-            var m: UInt32 = 0, size = UInt32(MemoryLayout<UInt32>.size)
-            var a = addr(kAudioDevicePropertyMute)
-            AudioObjectGetPropertyData(outputDevice, &a, 0, nil, &size, &m)
-            return m != 0
-        }
+        get { kept.muted }
         set {
-            var m: UInt32 = newValue ? 1 : 0
-            var a = addr(kAudioDevicePropertyMute)
-            AudioObjectSetPropertyData(outputDevice, &a, 0, nil, UInt32(MemoryLayout<UInt32>.size), &m)
+            kept.muted = newValue
+            audio.async {
+                offMain()
+                var m: UInt32 = newValue ? 1 : 0
+                var a = addr(kAudioDevicePropertyMute)
+                AudioObjectSetPropertyData(watchedDevice, &a, 0, nil, UInt32(MemoryLayout<UInt32>.size), &m)
+            }
         }
     }
     static var volumeSymbol: String {

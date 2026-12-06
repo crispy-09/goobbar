@@ -329,7 +329,8 @@ final class SystemStrip: NSView {
         }
         bar?.toast("\(name)  \(Int((level(p) * 100).rounded()))%", symbol: nil, seconds: 1.2)
     }
-    /// The volume's symbol follows changes made elsewhere (the keyboard's keys); called now and then by the app.
+    /// The volume's symbol follows changes made elsewhere (the keyboard's keys); called when Core Audio says the
+    /// volume or mute changed (Sys.audioChanged). Reads only the kept values: no Core Audio call on the main thread.
     func refresh() {
         guard panel == .none, !isHidden, wanted > 0 else { return }
         own["volume"]?.set(Sys.volumeSymbol)

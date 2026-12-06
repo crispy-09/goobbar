@@ -437,6 +437,21 @@ expect "hook dump | grep -q ' brightness=0.05 '" "a finger slid all the way down
 hook brightdry off > /dev/null
 expect "hook dump | grep -q 'brightnessDisplay=builtin'" "brightness is the built-in display's (whichever display is the main one)"
 
+print "== 19: the volume is kept off the main thread and follows changes made elsewhere"
+# nudges the system volume by 2 % (as the keyboard's keys would) and puts it back
+v0=$(osascript -e 'output volume of (get volume settings)' 2>/dev/null)
+if [[ "$v0" == <-> ]]; then
+  v1=$(( v0 >= 50 ? v0 - 2 : v0 + 2 ))
+  osascript -e "set volume output volume $v1"; sleep 0.6
+  got=$(hook dump | sed -n 's/.* volume=\([0-9.]*\) .*/\1/p')
+  osascript -e "set volume output volume $v0"; sleep 0.6
+  back=$(hook dump | sed -n 's/.* volume=\([0-9.]*\) .*/\1/p')
+  expect "(( got * 100 > v1 - 1.5 && got * 100 < v1 + 1.5 && back * 100 > v0 - 1.5 && back * 100 < v0 + 1.5 ))" "a change of the system volume reaches the kept value at once (set $v1 %: $got; back to $v0 %: $back)"
+else
+  print "(no output volume to nudge: skipped)"
+fi
+expect "hook dump | grep -q 'audioOnMain=0'" "no Core Audio call was made on the main thread"
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

@@ -1,9 +1,12 @@
 // Media.swift: the host as a consumer of GoobKit's media source contract, carrying what the sources say to the
 // plugins subscribed to the `media` topic (docs/plugin-protocol.md, "The media topic").
 //
-// Discovery is a rescan of the Goob runtime folder every 2 s (the contract allows that instead of FSEvents).
-// Trust: same user, then the source's running code must be one of `sourceApps`, signed by the host's own team,
-// and the source must call itself by the id its descriptor file has.
+// Discovery is a rescan of the Goob runtime folder every 2 s (the contract allows that instead of FSEvents). A
+// descriptor counts only when it follows the contract to the letter: named `<key>.json` after its id's key, socket
+// `<key>.sock`, `protocols` a list, a valid id that is known (equal to or below an identifier on `sourceApps`).
+// Trust: same user (check 1); the source's running code is one of `sourceApps`, signed by the host's own team
+// (check 2); at `welcome`, the source calls itself by its descriptor's id, and that id is its signing identifier or
+// below it (check 3).
 // Everything a source sends is cleaned (SourceCleaner, Limits.swift) before it is kept or passed on.
 // Staleness: after the Mac wakes or the clock jumps, the host asks every source for `getState` once.
 import Foundation
@@ -31,6 +34,10 @@ final class SourceLink {
     var retryAt = Date.distantPast
     var connecting = false
     var lastGetState = Date.distantPast
+    /// The signing identifier check 2 matched, for check 3.
+    var signer: String?
+    /// The descriptor as last read (to notice when it changes).
+    var descriptor = Data()
 
     init(id: String, name: String, kind: String, socketPath: String) {
         self.id = id; self.name = name; self.kind = kind; self.socketPath = socketPath
@@ -46,6 +53,10 @@ final class MediaBridge {
     private(set) var problems: [String: String] = [:]
     var changed: (() -> Void)?
     private var folder: URL?
+    /// The protocol versions GoobBar speaks.
+    static let protocols = [1]
+    /// Sources that refused `hello` with `protocol`: not tried again until their descriptor changes (id → descriptor).
+    private var protocolRefused: [String: Data] = [:]
 
     func start() {
         folder = GoobRuntime.folder()
@@ -85,29 +96,44 @@ final class MediaBridge {
 
     private func scan() {
         guard let folder else { return }
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        var seen: [String: (name: String, kind: String, socket: String)] = [:]
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        var seen: [String: (name: String, kind: String, socket: String, protocols: [Int], data: Data)] = [:]
         for f in files where f.pathExtension == "json" {
-            guard let d = try? Data(contentsOf: f), d.count < 64 * 1024,
+            let base = f.deletingPathExtension().lastPathComponent
+            guard let size = (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= 64 * 1024,
+                  let d = try? Data(contentsOf: f), d.count <= 64 * 1024,
                   let j = try? JSONSerialization.jsonObject(with: d) as? JSON,
-                  j.str("contract") == "goob.media-source", let id = j.str("id"), let sock = j.str("socket"),
-                  !sock.contains("/"), id.range(of: "^[A-Za-z0-9.-]{1,128}$", options: .regularExpression) != nil else { continue }
-            let protos: [Int] = (j["protocol"] as? NSNumber).map { [$0.intValue] } ?? ((j["protocol"] as? [NSNumber])?.map(\.intValue) ?? [])
-            guard protos.contains(1) else { problems[id] = "Speaks a newer protocol"; continue }
-            seen[id] = (capped(j.str("name") ?? id, 100), j.str("kind") ?? "", sock)
+                  j.str("contract") == "goob.media-source", let id = j.str("id"), GoobRuntime.validId(id),
+                  GoobRuntime.key(id) == base, j.str("socket") == base + ".sock",
+                  GoobRuntime.fits(id, sourceApps),                         // only known sources in protocol 1
+                  let list = j["protocols"] as? [Any], !list.isEmpty else { continue }
+            let protos = list.compactMap { v -> Int? in
+                guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite,
+                      n.doubleValue >= 1, n.doubleValue == n.doubleValue.rounded(), n.doubleValue < 1e6 else { return nil }
+                return n.intValue
+            }
+            guard protos.count == list.count else { continue }               // not a list of positive whole numbers
+            seen[id] = (capped(j.str("name") ?? id, 100), capped(j.str("kind") ?? "", 40), base + ".sock", protos, d)
         }
         let oldFound = found.keys.sorted()
         found = seen.mapValues { ($0.name, $0.kind) }
-        // gone, or switched off: disconnect
-        for (id, l) in links where seen[id] == nil || !cfg.sourcesOn.contains(id) {
+        for id in problems.keys where seen[id] == nil { problems[id] = nil }      // its descriptor is gone
+        for (id, s) in seen where Set(s.protocols).isDisjoint(with: Self.protocols) {
+            // listed, not connected, with which side needs updating
+            problems[id] = s.protocols.max()! > Self.protocols.max()! ? "GoobBar needs updating to use \(s.name)" : "\(s.name) needs updating"
+        }
+        for id in protocolRefused.keys where seen[id]?.data != protocolRefused[id] { protocolRefused[id] = nil }
+        // gone, switched off, or not to be connected: disconnect
+        for (id, l) in links where seen[id] == nil || !cfg.sourceOn(id) || Set(seen[id]!.protocols).isDisjoint(with: Self.protocols) {
             l.conn?.hangUp()
             if l.conn == nil { links[id] = nil }
         }
-        for (id, s) in seen where cfg.sourcesOn.contains(id) {
+        for (id, s) in seen where cfg.sourceOn(id) && !Set(s.protocols).isDisjoint(with: Self.protocols) && protocolRefused[id] == nil {
             let path = folder.appendingPathComponent(s.socket).path
             let l: SourceLink
             if let have = links[id], have.socketPath == path { l = have; l.name = s.name; l.kind = s.kind }
             else { links[id]?.conn?.hangUp(); l = SourceLink(id: id, name: s.name, kind: s.kind, socketPath: path); links[id] = l }
+            if l.descriptor != s.data { l.descriptor = s.data; l.retryAt = .distantPast }   // a new descriptor: try at once
             if l.conn == nil, !l.connecting, Date() >= l.retryAt { connect(l) }
         }
         if found.keys.sorted() != oldFound { changed?() }
@@ -118,10 +144,13 @@ final class MediaBridge {
         DispatchQueue.global(qos: .utility).async { [self] in
             var conn: LineConnection?
             var problem: String?
+            var signer: String?
             if let fd = UnixSocket.connect(l.socketPath) {
-                if Trust.peer(of: fd, among: sourceApps) != nil { conn = LineConnection(fd: fd) }
+                if let who = Trust.peer(of: fd, among: sourceApps) { conn = LineConnection(fd: fd); signer = who.identifier }
                 else {
-                    problem = Trust.strict ? "Not one of the Goob apps signed by this developer" : "GoobBar isn't signed by a developer"
+                    if !Trust.strict { problem = "GoobBar isn't signed by a developer" }
+                    else if Trust.updatedWhileRunning(fd, among: sourceApps) != nil { problem = "\(l.name) was updated while it was running; quit and reopen it" }
+                    else { problem = "Not one of the Goob apps signed by this developer" }
                     close(fd)
                 }
             }
@@ -130,17 +159,27 @@ final class MediaBridge {
                 self.problems[l.id] = problem
                 guard let conn, self.links[l.id] === l else { self.backOff(l); return }
                 l.conn = conn
+                l.signer = signer
                 l.lastHeard = Date()
                 conn.start({ m in self.handle(l, m) }, ended: { self.ended(l) })
-                self.send(l, ["type": "hello", "protocols": [1], "consumer": ["id": "dev.goob.bar", "name": "GoobBar"]]) { r in
-                    guard r.str("type") == "welcome" else { self.problems[l.id] = r.str("message").map { capped($0, 200) }; l.conn?.hangUp(); return }
-                    // the source must be the one its descriptor names (the user's switch is keyed by that id)
-                    let said = r.obj("source")?.str("id")
-                    guard said == l.id else {
-                        self.problems[l.id] = "Calls itself \(capped(said ?? "nothing", 128)), not \(l.id)"
-                        NSLog("GoobBar: source %@ said its id is %@; disconnected", l.id, said ?? "(none)")
-                        l.conn?.hangUp(); return
+                self.send(l, ["type": "hello", "protocols": Self.protocols, "consumer": ["id": "dev.goob.bar", "name": "GoobBar"]]) { r in
+                    func refuse(_ why: String) {
+                        self.problems[l.id] = why
+                        NSLog("GoobBar: source %@ refused: %@", l.id, why)
+                        l.conn?.hangUp()
                     }
+                    guard r.str("type") == "welcome" else {
+                        if r.str("code") == "protocol" { self.protocolRefused[l.id] = l.descriptor }   // until the descriptor changes
+                        refuse(r.str("message").map { capped($0, 200) } ?? "Refused the connection"); return
+                    }
+                    guard let v = r.num("protocol"), Self.protocols.contains(Int(exactly: v) ?? -1) else {
+                        refuse("Chose a protocol GoobBar doesn't speak"); return
+                    }
+                    // check 3: the source is the one its descriptor names, and its id fits its signing identifier
+                    let said = r.obj("source")?.str("id")
+                    guard said == l.id else { refuse("Calls itself \(capped(said ?? "nothing", 128)), not \(l.id)"); return }
+                    guard let signer = l.signer, GoobRuntime.fits(l.id, [signer]) else { refuse("\(l.name) doesn't match its signature"); return }
+                    self.problems[l.id] = nil
                     l.capabilities = ((r.list("capabilities") as? [String]) ?? []).prefix(64).map { capped($0, 40) }
                     if let src = r.obj("source") { l.name = capped(src.str("name") ?? l.name, 100); l.kind = capped(src.str("kind") ?? l.kind, 40) }
                     l.welcomed = true
@@ -166,7 +205,7 @@ final class MediaBridge {
         for (_, w) in l.waiting { w.timer.cancel(); w.reply(["type": "error", "code": "busy", "message": "The source went away"]) }
         l.waiting = [:]
         backOff(l)
-        if links[l.id] === l, !cfg.sourcesOn.contains(l.id) || found[l.id] == nil { links[l.id] = nil }
+        if links[l.id] === l, !cfg.sourceOn(l.id) || found[l.id] == nil { links[l.id] = nil }
         if was { publishers() }
     }
 
@@ -200,7 +239,7 @@ final class MediaBridge {
         var body = m; body["id"] = id
         let t = DispatchWorkItem { [weak self, weak l] in
             guard let l, let w = l.waiting.removeValue(forKey: id) else { return }
-            w.reply(["type": "error", "code": "busy", "message": "The source didn't answer in time"])
+            w.reply(["type": "error", "code": "busy", "message": "The source didn't answer in time", "timedOut": true])
             l.timeoutsInRow += 1
             if l.timeoutsInRow >= 3 { l.timeoutsInRow = 0; l.conn?.hangUp() }
             _ = self
@@ -210,13 +249,13 @@ final class MediaBridge {
         c.send(body)
     }
 
-    /// A `ping` after 30 s without a message; no answer within 5 s ends the connection.
+    /// A `ping` after 30 s without any message; a ping that times out (6 s) closes the connection at once.
     private func keepAlive() {
-        for l in links.values where l.welcomed {
-            if let p = l.pingOut, Date().timeIntervalSince(p) > 5 { l.conn?.hangUp(); continue }
-            if l.pingOut == nil, Date().timeIntervalSince(l.lastHeard) > 30 {
-                l.pingOut = Date()
-                send(l, ["type": "ping"])
+        for l in links.values where l.welcomed && l.pingOut == nil && Date().timeIntervalSince(l.lastHeard) > 30 {
+            l.pingOut = Date()
+            send(l, ["type": "ping"]) { [weak l] r in
+                l?.pingOut = nil
+                if r.bool("timedOut") == true { l?.conn?.hangUp() }
             }
         }
     }
@@ -246,6 +285,6 @@ final class MediaBridge {
     func request(to id: String, _ msg: JSON, _ reply: @escaping (JSON) -> Void) {
         guard let l = links[id], l.welcomed else { reply(["type": "error", "code": "notFound", "message": "That source isn't connected"]); return }
         var m = msg; m["id"] = nil; m["re"] = nil
-        send(l, m) { r in var r = SourceCleaner.message(r); r["re"] = nil; reply(r) }
+        send(l, m) { r in var r = SourceCleaner.message(r); r["re"] = nil; r["timedOut"] = nil; reply(r) }
     }
 }

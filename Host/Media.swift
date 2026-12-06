@@ -2,7 +2,10 @@
 // plugins subscribed to the `media` topic (docs/plugin-protocol.md, "The media topic").
 //
 // Discovery is a rescan of the Goob runtime folder every 2 s (the contract allows that instead of FSEvents).
-// Trust: same user, then the source's running code must be one of `sourceApps`, signed by the host's own team.
+// Trust: same user, then the source's running code must be one of `sourceApps`, signed by the host's own team,
+// and the source must call itself by the id its descriptor file has.
+// Everything a source sends is cleaned (SourceCleaner, Limits.swift) before it is kept or passed on.
+// Staleness: after the Mac wakes or the clock jumps, the host asks every source for `getState` once.
 import Foundation
 
 #if GOOB_TEST_SOURCE
@@ -27,6 +30,7 @@ final class SourceLink {
     var attempts = 0
     var retryAt = Date.distantPast
     var connecting = false
+    var lastGetState = Date.distantPast
 
     init(id: String, name: String, kind: String, socketPath: String) {
         self.id = id; self.name = name; self.kind = kind; self.socketPath = socketPath
@@ -46,7 +50,34 @@ final class MediaBridge {
     func start() {
         folder = GoobRuntime.folder()
         scan()
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.scan(); self?.keepAlive() }
+        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.scan(); self?.keepAlive(); self?.watchClock() }
+        NotificationCenter.default.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshStates("the clock was changed")
+        }
+    }
+
+    /// The wall clock against the monotonic one: a difference means the clock jumped, or the Mac slept (the
+    /// monotonic clock stops during sleep), and positions computed from `positionAt` can't be trusted.
+    private var lastWall = Date().timeIntervalSince1970
+    private var lastMono = Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+    private func watchClock() {
+        let wall = Date().timeIntervalSince1970, mono = Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+        let drift = (wall - lastWall) - (mono - lastMono)
+        lastWall = wall; lastMono = mono
+        if abs(drift) > 2 { refreshStates(String(format: "the clock moved %.0f s", drift)) }
+    }
+
+    /// The contract's staleness rule: after a wake or a clock jump, ask each source for its state once.
+    func refreshStates(_ why: String) {
+        for l in links.values where l.welcomed && Date().timeIntervalSince(l.lastGetState) > 1 {
+            l.lastGetState = Date()
+            NSLog("GoobBar: asking %@ for its state (%@)", l.id, why)
+            send(l, ["type": "getState"]) { [weak self] r in
+                guard r.str("type") == "state" else { return }
+                var m = r; m["re"] = nil
+                self?.received(l, m)
+            }
+        }
     }
 
     /// All descriptors in the folder (switched on or not), for the menu.
@@ -102,9 +133,16 @@ final class MediaBridge {
                 l.lastHeard = Date()
                 conn.start({ m in self.handle(l, m) }, ended: { self.ended(l) })
                 self.send(l, ["type": "hello", "protocols": [1], "consumer": ["id": "dev.goob.bar", "name": "GoobBar"]]) { r in
-                    guard r.str("type") == "welcome" else { self.problems[l.id] = r.str("message"); l.conn?.hangUp(); return }
-                    l.capabilities = (r.list("capabilities") as? [String]) ?? []
-                    if let src = r.obj("source") { l.name = capped(src.str("name") ?? l.name, 100); l.kind = src.str("kind") ?? l.kind }
+                    guard r.str("type") == "welcome" else { self.problems[l.id] = r.str("message").map { capped($0, 200) }; l.conn?.hangUp(); return }
+                    // the source must be the one its descriptor names (the user's switch is keyed by that id)
+                    let said = r.obj("source")?.str("id")
+                    guard said == l.id else {
+                        self.problems[l.id] = "Calls itself \(capped(said ?? "nothing", 128)), not \(l.id)"
+                        NSLog("GoobBar: source %@ said its id is %@; disconnected", l.id, said ?? "(none)")
+                        l.conn?.hangUp(); return
+                    }
+                    l.capabilities = ((r.list("capabilities") as? [String]) ?? []).prefix(64).map { capped($0, 40) }
+                    if let src = r.obj("source") { l.name = capped(src.str("name") ?? l.name, 100); l.kind = capped(src.str("kind") ?? l.kind, 40) }
                     l.welcomed = true
                     l.attempts = 0
                     let topics = ["state"] + ["queue", "lyrics"].filter { l.capabilities.contains($0) }
@@ -139,6 +177,13 @@ final class MediaBridge {
             return                                         // a late reply: ignored
         }
         guard l.welcomed, let type = m.str("type"), ["state", "queue", "lyrics"].contains(type) else { return }
+        received(l, m)
+    }
+
+    /// A `state`, `queue` or `lyrics` from a source (an event, or the reply to `getState`): cleaned, kept, passed on.
+    private func received(_ l: SourceLink, _ raw: JSON) {
+        let m = SourceCleaner.message(raw)
+        guard let type = m.str("type") else { return }
         if type == "queue", let old = l.last["queue"]?.num("revision"), let new = m.num("revision"), new < old { return }
         l.last[type] = m
         broadcast(["type": "topic", "topic": "media", "from": l.id, "msg": m])
@@ -201,6 +246,6 @@ final class MediaBridge {
     func request(to id: String, _ msg: JSON, _ reply: @escaping (JSON) -> Void) {
         guard let l = links[id], l.welcomed else { reply(["type": "error", "code": "notFound", "message": "That source isn't connected"]); return }
         var m = msg; m["id"] = nil; m["re"] = nil
-        send(l, m) { r in var r = r; r["re"] = nil; reply(r) }
+        send(l, m) { r in var r = SourceCleaner.message(r); r["re"] = nil; reply(r) }
     }
 }

@@ -8,7 +8,7 @@
 // --id-suffix X serves `dev.goob.testsource.X` (named "Test source X"), a second source beside the first, for the
 // media plugin's source chooser. --stopped starts with nothing loaded (`playback: stopped`, `track: null`) until
 // `play`. It offers `rate` (`setRate`, 0.5–3), `volume` (`setVolume`), `like` (`setLiked`, kept in memory only),
-// `queueEdit` (`moveQueueItem`, `removeQueueItem`, `clearQueue`), `show` (it has no window: logged) and the `levels` topic: made-up sound levels, 16
+// `queueEdit` (`moveQueueItem`, `removeQueueItem`, `clearQueue`), `show` (it has no window: it keeps a pretend one, shown or not, and logs it; `toggle: true` hides the pretend window when it is shown) and the `levels` topic: made-up sound levels, 16
 // bands at 30 a second, while playing and subscribed, one all-zero message when playback stops, and a message
 // dropped rather than queued when the consumer is behind (--no-levels leaves the capability out).
 //
@@ -262,6 +262,8 @@ func artwork(_ id: String, maxSize: Int) -> JSON? {
 
 /// --kind K: the kind it says it is (library by default; `system` to stand in for "whatever else plays").
 let sourceKind: String = { if let i = args.firstIndex(of: "--kind"), i + 1 < args.count { return args[i + 1] }; return "library" }()
+/// The pretend window `show` brings forward and `show` with `toggle` hides again.
+var windowShown = false
 let capabilities = ["play", "pause", "next", "previous", "seek", "queue", "lyrics", "artwork", "playItems", "rate", "volume", "like", "queueEdit", "show"]
     + (args.contains("--no-levels") ? [] : ["levels"])
 /// The protocol versions this source speaks. `--speaks N` pretends to speak only N while the descriptor still says
@@ -394,8 +396,12 @@ final class Consumer {
             }
             reply(m, ["type": "ok"])
         case "clearQueue": player.clearAfter(); log("\(who) cleared the queue"); reply(m, ["type": "ok"])
-        case "show":                                        // it has no window: it says so, also with --quiet
-            FileHandle.standardError.write("testsource: \(who) asked for the window (show)\n".data(using: .utf8)!)
+        case "show":
+            // it has no window: a pretend one, said aloud (also with --quiet); `toggle` hides it when it is shown
+            if m["toggle"] != nil && m.bool("toggle") == nil { error(m, "invalid", "toggle is true or false"); return }
+            let toggle = m.bool("toggle") ?? false
+            windowShown = toggle ? !windowShown : true
+            FileHandle.standardError.write("testsource: \(who) asked for the window (show\(toggle ? " toggle" : "")): \(windowShown ? "shown" : "hidden")\n".data(using: .utf8)!)
             reply(m, ["type": "ok"])
         case "setLiked":
             guard let l = m.bool("liked") else { error(m, "invalid", "liked is missing"); return }

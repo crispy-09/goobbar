@@ -278,7 +278,9 @@ strip() { hook dump | grep '^strip=' }
 expect "strip | grep -q '^strip=brightness,volume,library expanded=false panel=none'" "brightness, volume and the media plugin's Library button are on the bar"
 expect "[[ \"\$(hook finger 985 look)\" == 'strip library' && \"\$(hook finger 840 look)\" == 'strip brightness' && \"\$(hook finger 500 look)\" == 'dev.goob.bar.media '* ]]" "touches reach the strip's buttons, and the media plugin beside them"
 hook finger 985 > /dev/null
-expect "waitfor '$H/ts.log' 'asked for the window (show)'" "Library asks the source for its window (show)"
+expect "waitfor '$H/ts.log' 'asked for the window (show toggle): shown'" "Library asks the source for its window (show, toggle)"
+hook finger 985 > /dev/null
+expect "waitfor '$H/ts.log' 'asked for the window (show toggle): hidden'" "pressed again while the window is in front, it goes away"
 hook set media library false > /dev/null; sleep 0.5
 expect "strip | grep -q '^strip=brightness,volume expanded'" "the media plugin's Library Button switch takes it away"
 hook set media library true > /dev/null; sleep 0.5

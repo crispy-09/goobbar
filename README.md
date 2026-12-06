@@ -260,7 +260,7 @@ The Touch Bar parts of LyricsBar (its library window, own player, scrobbling and
 | Title card, title when no lyrics, NEXT at the end | **Have** | Pushed up as LyricsBar does; the end-of-song card and the next title come in from the right. |
 | Swipe between songs with a preview | **Have** | LyricsBar's preview, ↶ and thresholds, drawn by the host (`swipe` on a text item). |
 | Album art as the bar's background | **Have** | General → Background → Album Art. |
-| Cover; hold opens the library | **Partly** | Cover yes; a tap or hold opens the controls. The Library button in the strip opens the source's window (`show`). |
+| Cover; hold opens the library | **Partly** | Cover yes; a tap or hold opens the controls. The Library button in the strip opens the source's window and, pressed again while it is in front, hides it (`show` with `toggle`). |
 | Controls, times, seek bar | **Have** | |
 | Up Next strip | **Have** | LyricsBar's strip in the host: fling, hold to lift, drag to move with edge scrolling, bin to remove, pull for Clear. Needs `queueEdit` from the source (GoobMusic: not yet). No covers on the cells. |
 | Visualiser (background and compact) | **Partly** | Both styles, through the fast path. Needs `levels` from the source; GoobMusic has none yet, LyricsBar taps the audio itself. |

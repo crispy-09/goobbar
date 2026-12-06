@@ -612,7 +612,8 @@ plugin.onStrip = { item, action, e in
 }
 plugin.onPress = { item in
     // the Library button in the host's strip: the source's own window comes to the front
-    if item == "library" { if let id = libraryFor { command("show", to: id) }; return }
+    // (`toggle`: pressed again while the window is in front, it goes away; a source from before `toggle` shows it)
+    if item == "library" { if let id = libraryFor { command("show", ["toggle": true], to: id) }; return }
     bump()
     guard let s = sources[shownId ?? ""] else { return }
     switch item {

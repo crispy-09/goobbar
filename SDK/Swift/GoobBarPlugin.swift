@@ -1,6 +1,12 @@
 // GoobBarPlugin.swift: the Swift side of GoobBar's plugin protocol (docs/plugin-protocol.md), for plugins written
-// in Swift. Compile it together with Shared/Lines.swift and Shared/Trust.swift. A plugin in another language
-// speaks the same JSON lines itself.
+// in Swift. Compile it together with Shared/Lines.swift, Shared/Trust.swift and the host pin, GoobBarPin.swift
+// (`let goobBarHostTeam: String? = "<Team ID>"`: build.sh writes it into build/ from the identity the host is
+// signed with). A plugin in another language speaks the same JSON lines itself.
+//
+// Before a single message is sent the plugin checks that the socket's listener is GoobBar: code signed as
+// `dev.goob.bar` by the pinned team (`hostRequirement`). That check doesn't depend on the plugin's own signature,
+// so it works the same for a plugin of another developer or an ad hoc build. A fork of GoobBar sets
+// `GoobBarPlugin.hostTeam` (or, for a host with another identifier, `hostRequirementOverride`) before `start()`.
 //
 //   let p = GoobBarPlugin(id: "dev.example.clock", name: "Clock", version: "1.0")
 //   p.region = ["min": 80, "ideal": 120, "max": 160, "priority": 20]
@@ -25,6 +31,11 @@ final class GoobBarPlugin {
     var onPublishers: ((_ topic: String, _ publishers: [JSON]) -> Void)?
     var onTopic: ((_ topic: String, _ from: String, _ msg: JSON) -> Void)?
     var onDisconnect: (() -> Void)?
+    /// The host refused `hello` (`denied`: waiting for the user, switched off or turned down; `busy`: another copy
+    /// is connected). The message is the host's, for the user.
+    var onRefused: ((_ code: String, _ message: String) -> Void)?
+    /// The user changed what this plugin may do while it is connected.
+    var onGrants: ((Set<String>) -> Void)?
 
     private(set) var connected = false
     private(set) var grants: Set<String> = []
@@ -35,6 +46,17 @@ final class GoobBarPlugin {
     let launchedByHost = ProcessInfo.processInfo.environment["GOOBBAR_SOCKET"] != nil
 
     static let hostId = "dev.goob.bar"
+    /// The Team ID GoobBar is signed with. Nil: no host is trusted, and the plugin never connects.
+    static var hostTeam: String? = goobBarHostTeam
+    /// A whole requirement instead of the one built from `hostId` and `hostTeam`.
+    static var hostRequirementOverride: String?
+    /// What the host's running code must satisfy.
+    static var hostRequirement: String? {
+        if let o = hostRequirementOverride { return o }
+        guard let t = hostTeam, t.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil else { return nil }
+        return "anchor apple generic and identifier \"\(hostId)\" and certificate leaf[subject.OU] = \"\(t)\""
+    }
+    private var retryDelay = 3.0
     static var socketPath: String {
         if let p = ProcessInfo.processInfo.environment["GOOBBAR_SOCKET"] { return p }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -51,7 +73,11 @@ final class GoobBarPlugin {
             var c: LineConnection?
             if let fd = UnixSocket.connect(Self.socketPath) {
                 // the listener must be GoobBar itself, not something that put a socket in its place
-                if Trust.peer(of: fd, among: [Self.hostId]) != nil { c = LineConnection(fd: fd) } else { close(fd) }
+                if let req = Self.hostRequirement, Trust.peer(of: fd, satisfies: req) { c = LineConnection(fd: fd) }
+                else {
+                    close(fd)
+                    FileHandle.standardError.write("GoobBarPlugin: the listener isn't GoobBar signed by the pinned team\n".data(using: .utf8)!)
+                }
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -62,8 +88,11 @@ final class GoobBarPlugin {
                     guard let self else { return }
                     guard r.str("type") == "welcome" else {
                         FileHandle.standardError.write("GoobBar refused: \(r.str("message") ?? "?")\n".data(using: .utf8)!)
+                        self.retryDelay = 10                    // waiting for the user: don't knock every 3 s
+                        self.onRefused?(r.str("code") ?? "", r.str("message") ?? "")
                         return
                     }
+                    self.retryDelay = 3
                     self.connected = true
                     self.grants = Set((r.list("grants") as? [String]) ?? [])
                     self.onWelcome?(self.grants)
@@ -76,7 +105,7 @@ final class GoobBarPlugin {
 
     private func retry() {
         if launchedByHost { exit(0) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.attempt() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay) { [weak self] in self?.attempt() }
     }
 
     private func ended() {
@@ -95,6 +124,7 @@ final class GoobBarPlugin {
         case "seek": onSeek?(m.str("item") ?? "", m.num("fraction") ?? 0, m.str("phase") ?? "ended")
         case "touch": onTouch?(m.str("item") ?? "", m.str("phase") ?? "", m.num("x") ?? 0)
         case "visible": onVisible?(m.bool("visible") ?? true)
+        case "grants": grants = Set((m.list("grants") as? [String]) ?? []); onGrants?(grants)
         case "publishers": onPublishers?(m.str("topic") ?? "", m.objs("publishers"))
         case "topic": if let msg = m.obj("msg") { onTopic?(m.str("topic") ?? "", m.str("from") ?? "", msg) }
         default: break

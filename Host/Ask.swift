@@ -199,6 +199,9 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private var timer: Timer?
     /// The catcher was seen to have the keyboard (windowDidBecomeKey); from then on losing it cancels.
     private var keyConfirmed = false
+    /// The catcher lost the keyboard to another app or window the user chose: typing ends without bringing the app
+    /// that was in front before back.
+    private var leftByUser = false
     private var round = 0
 
     static let minInterval = 10.0, cooldown = 30.0
@@ -277,6 +280,7 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
             c.setFrame(NSRect(x: scr.frame.midX, y: scr.visibleFrame.minY + 8, width: 1, height: 1), display: false)
         }
         keyConfirmed = false
+        leftByUser = false
         round += 1
         let r = round
         show()
@@ -366,8 +370,9 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         if phase == .typing { keyConfirmed = true }
     }
     func windowDidResignKey(_ n: Notification) {
-        // the user went to another window: what they type next isn't meant for this line
-        if phase == .typing, keyConfirmed { finish(nil, reason: "cancelled") }
+        // the user went to another window: what they type next isn't meant for this line, and the app they chose
+        // keeps the keyboard (the one in front before isn't brought back over it)
+        if phase == .typing, keyConfirmed { leftByUser = true; finish(nil, reason: "cancelled") }
     }
 
     /// The plugin went away, or lost the `ask` grant: its question goes too.
@@ -397,9 +402,11 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         catcher?.orderOut(nil)
         input.string = ""                                  // nothing typed is kept
         input.undoManager?.removeAllActions()
-        // back to whatever the user was in, unless GoobBar's own settings window is in front
-        if !SettingsWindow.shared.isOpen { previousApp?.activate() }
+        // back to whatever the user was in, unless the user went somewhere else themselves (a click on another
+        // app, ⌘Tab: the catcher lost the keyboard) or GoobBar's own settings window is in front
+        if !leftByUser && !SettingsWindow.shared.isOpen { previousApp?.activate() }
         previousApp = nil
+        leftByUser = false
     }
 
     var isAsking: Bool { asker != nil }

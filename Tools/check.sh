@@ -2,7 +2,8 @@
 # Tools/check.sh [build-dir]: the security and robustness checks from the review, run live against a second,
 # preview-only host with its own folder (GOOBBAR_HOME), so it can run beside the GoobBar on the Touch Bar.
 # Needs a development build (`./build.sh build/dev`). Prints PASS/FAIL per check and exits non-zero on a failure.
-# Sections 4b and 16 take the keyboard for a moment (three times and once) (a reply typed on the bar): don't type meanwhile.
+# Sections 4b and 16 take the keyboard for a moment (eight times and once) (a reply typed on the bar), and 4b brings
+# Finder forward twice (and the app that was in front back after): don't type meanwhile.
 # Leaves nothing behind: the host, the test source and the probes are stopped and the folder removed.
 set -u
 cd "${0:A:h}/.."
@@ -115,7 +116,7 @@ expect "hook dump | grep -q 'asking=false askOnBar=false'" "revoking the ask gra
 kill $PP 2>/dev/null
 hook grant dev.goob.probe ask on > /dev/null
 
-print "== 4b: a reply typed on the bar (takes the keyboard for a moment, three times)"
+print "== 4b: a reply typed on the bar (takes the keyboard for a moment, eight times)"
 state() { hook dump | grep '^takeover=' }
 replybanner() { hook takeoverforget > /dev/null; hook askforget > /dev/null; "$1" banner normal 20 hold > "$H/rp.log" 2>&1 & RP=$!; waitfor "$H/rp.log" "takeover normal: true"; sleep 0.3 }
 # a third-party plugin's own Reply button: its question still waits for the host's Reply
@@ -179,6 +180,23 @@ hook key cmdq > /dev/null; hook key cmdcomma > /dev/null; hook key cmdw > /dev/n
 expect "alive && state | grep -q 'typing=true key=true .*typed=\"kept\"' && ! hook dump | grep -q 'settingsOpen=true'" "⌘Q, ⌘, and ⌘W while typing are swallowed: GoobBar keeps running and the line keeps the keyboard"
 hook key escape > /dev/null; sleep 0.4
 kill $RP 2>/dev/null
+# leaving for another app: typing ends, the catcher doesn't take the keyboard back, and the app chosen stays in front
+# (Finder, brought forward by the hook as a click on it would; whatever was in front is brought back afterwards)
+prev=$(hook front); print "in front before: $prev"
+leave() {
+  replybanner "$B/GoobProbeFirstParty"
+  hook finger 900 > /dev/null
+  for i in {1..40}; do state | grep -q 'key=true' && break; sleep 0.02; done
+  sleep $1; hook askleave > /dev/null; sleep 1.5
+}
+leave 0
+expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'typing=false key=false' && [[ \$(hook front) == com.apple.finder ]]" "leaving within the first moment cancels and nothing takes the keyboard back"
+kill $RP 2>/dev/null
+[[ "$prev" == com.* || "$prev" == org.* ]] && open -b "$prev"; sleep 0.5
+leave 1
+expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'typing=false key=false' && [[ \$(hook front) == com.apple.finder ]]" "leaving later cancels, and the app the user went to stays in front (the one before isn't brought back)"
+kill $RP 2>/dev/null
+[[ "$prev" == com.* || "$prev" == org.* ]] && open -b "$prev"; sleep 0.5
 hook grant dev.goob.probe ask off > /dev/null
 
 print "== 5: settings window"

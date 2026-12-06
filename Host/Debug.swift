@@ -25,6 +25,8 @@
 //                                window that has the keyboard (not the window server: that the hardware keyboard
 //                                reaches that window is what `key=true front=true` in the dump says)
 //   key return|escape|delete|left|right|selectall|optreturn|cmdq|cmdcomma|cmdw   one such key press
+//   askleave                     the user going to another app while a reply is typed (Finder is brought forward)
+//   front                        the bundle id of the app in front
 //   bar hide|show                the strip's Regular Touch Bar button (the bar handed back), and Show on the Touch Bar
 //   answer [text]                answers the open question with text outright (none: cancels it)
 //   takeoverclose                ✕ on the bar during a takeover (as the user would)
@@ -165,6 +167,12 @@ enum DebugHooks {
             }
             write("ok")
         case "askopen": Ask.shared.reply(); write("ok")
+        case "askleave":
+            // the user going to another app while a reply is typed (as a click on it or ⌘Tab would): Finder comes forward
+            let c = NSWorkspace.OpenConfiguration(); c.activates = true
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"), configuration: c) { _, _ in }
+            write("ok")
+        case "front": write(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none")
         case "bar":
             // what the strip's Regular Touch Bar button and the menu's Show on the Touch Bar do
             let app = NSApp.delegate as? App

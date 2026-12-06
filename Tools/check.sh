@@ -44,6 +44,10 @@ print "== 1, 10, 8: fast path"
 "$B/GoobProbeFirstParty" abuse fastpath > "$H/fp.log" 2>&1 &
 PP=$!
 if waitfor "$H/fp.log" SURFACE_REVOKE_NOW; then
+  d=$(hook dump | grep '^dev.goob.bar.visualizer')
+  shown=$(print -r -- "$d" | sed -n 's/.*framesShown=\([0-9]*\).*/\1/p'); co=$(print -r -- "$d" | sed -n 's/.*coalesced=\([0-9]*\).*/\1/p')
+  print "frames shown $shown, coalesced $co"
+  expect "(( shown <= 300 && co > 0 ))" "a frame flood is shown at display rate at most (4 s: $shown shown) and the rest coalesced"
   hook grant dev.goob.bar.visualizer surface off > /dev/null
 fi
 wait $PP

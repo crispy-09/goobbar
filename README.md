@@ -70,6 +70,7 @@ build/GoobBar.app/Contents/MacOS/GoobBar      # the host; it starts the media pl
 
 - **Signing is required for anything to connect.** `GOOBBAR_SIGN_ID` is a code-signing identity (SHA-1 or name) of the Goob team; the build reads the Team ID from it, gives the host, the media plugin and the test source the App Group entitlement `<TeamID>.dev.goob`, and pins the same Team ID into the plugin SDK (`build/GoobBarPin.swift`); both are written into `build/`, never into the repo. An ad hoc build runs but admits no plugin and connects to no source, by design. The Apple Development certificate LyricsBar is signed with works (`the legacy LyricsBar data folder/sign-id`).
 - **After a rebuild, restart whatever was running.** A running program whose code changed on disk (a new code directory hash: changed code, signing options or entitlements) fails the other side's signature check; one merely re-signed the same way doesn't (`docs/contract-feedback.md`, "When macOS refuses a program changed on disk").
+- `./build.sh build/dev` builds a development copy elsewhere, so `build/GoobBar.app` (the one on the Touch Bar) isn't replaced under a running host. `Tools/check.sh build/dev` runs the security checks against a second, preview-only host (`GOOBBAR_HOME`, development builds only), beside the real one.
 - `RELEASE=1 ./build.sh` builds `GoobBar.app` only: the test source is left off the host's list of known sources, the debug hooks are compiled out of the host, and neither the test source nor the probes are built.
 - GoobBar is not installed anywhere and has no launch agent; **Open at Login** (General, off by default) registers the app itself as a login item with `SMAppService.mainApp`, the way a signed app does it, and turning it off unregisters it.
 - The settings page is rebuilt by `build.sh` when node and GoobKit's packages (`../GoobKit/node_modules`) are there (`node Settings/build.mjs`; `Settings/node_modules` is a link to GoobKit's); otherwise the committed `Settings/settings.html` is copied as it is.
@@ -174,6 +175,15 @@ On macOS 27.2.1, Apple Silicon, all three programs signed with an Apple Developm
 
   The first version of the fast path cost host 8.1 % / plugin 6.4 % with the visualiser on (`docs/plugin-protocol.md`, "The fast path"). **LyricsBar's own figures weren't measured**: it had been stopped by the user for this test, and starting it again was ruled out.
 
+- **The review's attacks, live** (`Tools/check.sh build/dev`: a second host in the preview with its own `GOOBBAR_HOME`, beside the one on the Touch Bar; every check passes):
+  - fast path: `ftruncate(fd, 0)` on the shared memory fails (`EINVAL`, size unchanged), and growing it fails too; out-of-range buffers, an unknown item and garbage in `frame` are ignored; 1,373 frames in 4 s with the memory rewritten throughout by another thread: the host kept answering, every frame came back, 228 shown and 1,141 coalesced (display rate at most); with "Draw its own pictures" turned off no frame was taken and no new surface given;
+  - 1,500 descriptors sent with `SCM_RIGHTS` (500 messages with one, 10 with 100): the host's open files went from 73 to 61, and it kept answering;
+  - a third-party plugin: no `high` takeover (`denied`), re-asking every 2 s couldn't hold the bar past 30.1 s, `busy` for 15 s afterwards, the host's ✕ and the plugin's signed identifier drawn during its takeover, revoking `takeover` ended one in progress; no sound levels with `topic:media` (`denied`);
+  - `ask`: the question waited on the bar (panel not open) under the plugin's signed identifier; a second ask at once `busy`; ✕ on the bar answered `cancelled`; asking within 30 s after that `busy`; revoking `ask` took an open question away;
+  - settings window: navigating the page away and a frame to another origin were refused (the page stayed `settings.html`), a setting with an undeclared key and an invalid choice were refused and nothing was stored;
+  - lock screen (through the `screens lock|wake|unlock` hook): locking took the bar down and stopped the sources' levels, the display waking behind the lock didn't bring it back, unlocking did;
+  - theme files: a FIFO named `theme.json` didn't hang the host, a symbolic link to 5 MB wasn't followed, and only `#rrggbb` colours from `external.json` reached the settings page.
+
 **Not checked:**
 
 - Anything with a finger: taps, holds and swipes were all driven with the hooks.
@@ -188,11 +198,13 @@ On macOS 27.2.1, Apple Silicon, all three programs signed with an Apple Developm
 - `getState` after a real wake or a real clock change (only through the `clockjump` and `screens` hooks).
 - Hiding by priority when plugins' minimums don't fit. With two plugins (the media plugin and a probe asking for 120–200 pt at priority 10) the width was shared as described: 860 and 120 pt, or 880 and 100.
 - The menu bar menu and the settings window by hand (the window was driven by running script in its page).
+- The real lock screen and its notifications (`com.apple.screenIsLocked`/`Unlocked`, `CGSSessionScreenIsLocked`): only through the hook, since this Mac couldn't be locked during testing. The host's ✕ and the ask strip's buttons on the real glass (driven through hooks in the preview).
 
 ## Quirks and limits
 
 - **The visualiser needs a source that sends `levels`**; GoobBar doesn't tap the Mac's audio itself (that would need the screen and audio recording permission).
-- **One takeover at a time**; an equal priority waits (`busy`), and nothing is queued for the plugin.
+- **One takeover at a time**; an equal priority waits (`busy`), and nothing is queued for the plugin. At most 30 s (`normal`) or 120 s (`high`, first-party only) at a stretch, then 15 s before the same plugin may again (two minutes after the user's ✕).
+- **The bar goes down while the screen is locked** and comes back on unlock; nothing of the plugins' shows on a locked Mac. There is no setting for it.
 - **The ask panel's text field has no inner padding** (a plain field with GoobKit's dark colours); fine for a line, worth a proper field later.
 - **The settings page is one 128 KB file** (scripts and styles inlined), because a page loaded from disk in WKWebView can't load module scripts from other files.
 - **A frozen plugin takes about 30 s to be replaced** (15 s quiet before the host pings, 5 s for the answer, then the stop and restart). Its region keeps its last picture meanwhile.

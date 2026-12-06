@@ -259,7 +259,7 @@ enum DebugHooks {
         s += "presented=\((NSApp.delegate as? App)?.presented ?? false) lockedAway=\((NSApp.delegate as? App)?.lockedAway ?? false) background=\(((NSApp.delegate as? App)?.wallpaperKey ?? "").prefix(60))\n"
         s += "login=\(SettingsWindow.loginStatus) settingsOpen=\(SettingsWindow.shared.isOpen) \(SettingsWindow.shared.debugCounts)\n"
         s += "takeover=\(Takeover.shared.holder?.pluginId ?? "none") priority=\(Takeover.shared.priority) guard=\(bar?.takeoverGuard.superview != nil) guardLabel=\(bar?.takeoverGuard.label.stringValue ?? "") \(Ask.shared.debugState)\n"
-        s += "\(bar?.strip.debugState ?? "") volume=\(String(format: "%.2f", Sys.volume)) muted=\(Sys.muted) brightness=\(String(format: "%.2f", Sys.brightness)) keyboard=\(KeyboardLight.available ? String(format: "%.2f", KeyboardLight.level) : "none")\n"
+        s += "\(bar?.strip.debugState ?? "") volume=\(String(format: "%.2f", Sys.volume)) muted=\(Sys.muted) brightness=\(String(format: "%.2f", Sys.brightness)) brightnessDisplay=\(CGDisplayIsBuiltin(Sys.display) != 0 ? "builtin" : "other") keyboard=\(KeyboardLight.available ? String(format: "%.2f", KeyboardLight.level) : "none")\n"
         s += "folderProblem=\(MediaBridge.shared.folderProblem ?? "none") closedAtAccept=\(PluginHost.shared.closedAtAccept) sessions=\(PluginHost.shared.sessions.count)\n"
         for r in PluginHost.shared.waiting { s += "waiting \(r.signer): \(r.identifier)\(r.installed ? " (installed)" : "")\n" }
         for id in cfg.approved.keys.sorted() { s += "grants \(id)=\(grantsFor(id).sorted())\n" }

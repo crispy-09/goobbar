@@ -12,6 +12,13 @@ enum Sys {
     private typealias GetB = @convention(c) (UInt32, UnsafeMutablePointer<Float>) -> Int32
     private typealias SetB = @convention(c) (UInt32, Float) -> Int32
 
+    /// The display the strip's brightness is for: the built-in one (the Touch Bar's own Mac), also while an external
+    /// display is the main one; the main display only when the built-in one is off (the lid closed).
+    static var display: CGDirectDisplayID {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
+        guard CGGetOnlineDisplayList(16, &ids, &n) == .success else { return CGMainDisplayID() }
+        return ids.prefix(Int(n)).first { CGDisplayIsBuiltin($0) != 0 } ?? CGMainDisplayID()
+    }
     /// The dimmest the strip sets the display: at 0 the built-in display goes black, and with it the way back up.
     static let minBrightness: Float = 0.05
     static var brightness: Float {
@@ -20,7 +27,7 @@ enum Sys {
             if debugDry { return debugSent ?? 0.5 }
             #endif
             var b: Float = 0.5
-            if let f = dlsym(ds, "DisplayServicesGetBrightness") { _ = unsafeBitCast(f, to: GetB.self)(CGMainDisplayID(), &b) }
+            if let f = dlsym(ds, "DisplayServicesGetBrightness") { _ = unsafeBitCast(f, to: GetB.self)(display, &b) }
             return b
         }
         set {
@@ -29,7 +36,7 @@ enum Sys {
             if debugDry { debugSent = v; return }
             #endif
             if let f = dlsym(ds, "DisplayServicesSetBrightness") {
-                _ = unsafeBitCast(f, to: SetB.self)(CGMainDisplayID(), v)
+                _ = unsafeBitCast(f, to: SetB.self)(display, v)
             }
         }
     }

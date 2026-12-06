@@ -100,24 +100,61 @@ final class LineConnection {
         }
     }
 
+    /// A limit on what the other side may send: `perSecond` messages (and `bytesPerSecond`) sustained, `burst` at
+    /// once. Lines over the limit are dropped unread, on the reading thread, so they cost the receiver almost
+    /// nothing. A sender that keeps going over the limit (drops with no drop-free second between them) for
+    /// `disconnectAfter` seconds is disconnected.
+    struct RateLimit {
+        var perSecond: Double, burst: Double, bytesPerSecond: Double, byteBurst: Double, disconnectAfter: Double
+    }
+    /// Set before `start`. Called on the reading thread with the number of lines dropped so far, once per second
+    /// while dropping and once when the sender is disconnected for it.
+    var rateLimit: RateLimit?
+    var onDropped: ((_ dropped: Int, _ disconnected: Bool) -> Void)?
+
     /// Reads until the other end goes away or breaks the framing. Messages and the end are delivered on `queue`.
     func start(on queue: DispatchQueue = .main, _ message: @escaping (JSON) -> Void, ended: @escaping () -> Void) {
         lock.lock(); started = true; lock.unlock()
         Thread.detachNewThread { [self] in
             var pending = Data()
             var buf = [UInt8](repeating: 0, count: 64 * 1024)
+            // token buckets (messages, bytes), refilled from the monotonic clock
+            let lim = rateLimit
+            var tokens = lim?.burst ?? 0, byteTokens = lim?.byteBurst ?? 0
+            var last = DispatchTime.now().uptimeNanoseconds
+            var overSince: UInt64?, lastDrop: UInt64 = 0, lastReport: UInt64 = 0
+            var dropped = 0
             reading: while true {
                 let n = read(fd, &buf, buf.count)
                 if n < 0 && errno == EINTR { continue }
                 if n <= 0 { break }
                 pending.append(buf, count: n)
-                while let nl = pending.firstIndex(of: 0x0A) {
-                    let line = pending.subdata(in: pending.startIndex..<nl)
-                    pending.removeSubrange(pending.startIndex...nl)
-                    if line.count > LineConnection.maxLine { break reading }
-                    guard let o = try? JSONSerialization.jsonObject(with: line) as? JSON, o["type"] is String else { break reading }
+                // split every complete line out of what has arrived, then drop them from `pending` in one go
+                var cut = pending.startIndex
+                while let nl = pending[cut...].firstIndex(of: 0x0A) {
+                    let range = cut..<nl
+                    cut = nl + 1
+                    if range.count > LineConnection.maxLine { break reading }
+                    if let lim {
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        let dt = Double(now - last) / 1e9; last = now
+                        tokens = min(lim.burst, tokens + dt * lim.perSecond)
+                        byteTokens = min(lim.byteBurst, byteTokens + dt * lim.bytesPerSecond)
+                        if tokens < 1 || byteTokens < Double(range.count) {
+                            dropped += 1
+                            // a drop-free second ends a spell of dropping; a spell longer than the limit disconnects
+                            if overSince == nil || now - lastDrop > 1_000_000_000 { overSince = now }
+                            lastDrop = now
+                            if Double(now - overSince!) / 1e9 > lim.disconnectAfter { onDropped?(dropped, true); break reading }
+                            if now - lastReport > 1_000_000_000 { lastReport = now; onDropped?(dropped, false) }
+                            continue
+                        }
+                        tokens -= 1; byteTokens -= Double(range.count)
+                    }
+                    guard let o = try? JSONSerialization.jsonObject(with: pending.subdata(in: range)) as? JSON, o["type"] is String else { break reading }
                     queue.async { message(o) }
                 }
+                if cut > pending.startIndex { pending.removeSubrange(pending.startIndex..<cut) }
                 if pending.count > LineConnection.maxLine { break }          // no newline within 1 MiB
             }
             lock.lock(); closed = true; lock.unlock()
@@ -150,7 +187,12 @@ final class LineConnection {
 // Small readers for loosely typed JSON.
 extension Dictionary where Key == String, Value == Any {
     func str(_ k: String) -> String? { self[k] as? String }
-    func num(_ k: String) -> Double? { (self[k] as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0.doubleValue } }
+    /// A number, only when it is finite (the JSON parser turns `-1e400` into -inf).
+    func num(_ k: String) -> Double? {
+        (self[k] as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0.doubleValue }.flatMap { $0.isFinite ? $0 : nil }
+    }
+    /// A finite number clamped to `r`.
+    func num(_ k: String, in r: ClosedRange<Double>) -> Double? { num(k).map { Swift.min(r.upperBound, Swift.max(r.lowerBound, $0)) } }
     func bool(_ k: String) -> Bool? { (self[k] as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil } }
     func obj(_ k: String) -> JSON? { self[k] as? JSON }
     func list(_ k: String) -> [Any]? { self[k] as? [Any] }
@@ -159,6 +201,12 @@ extension Dictionary where Key == String, Value == Any {
 
 /// Unix time in milliseconds, the contract's clock.
 func nowMs() -> Double { (Date().timeIntervalSince1970 * 1000).rounded() }
+
+/// An Int from a number that may be anything (huge, negative, NaN): clamped to `lo...hi` first, so it can't trap.
+func clampedInt(_ d: Double?, _ lo: Int, _ hi: Int) -> Int? {
+    guard let d, d.isFinite else { return nil }
+    return Int(Swift.min(Double(hi), Swift.max(Double(lo), d.rounded(.towardZero))))
+}
 
 /// Cuts text to `max` UTF-8 bytes at a character boundary and replaces control characters (the contract's caps).
 func capped(_ s: String, _ max: Int) -> String {

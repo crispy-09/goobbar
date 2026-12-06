@@ -3,6 +3,10 @@
 import AppKit
 import CoreImage
 
+// First thing, before anything else can run: a SIGHUP's default action ends the process. Development builds
+// handle it later (the debug hooks); until then, and always in a release build, it is ignored (docs/seam.md).
+signal(SIGHUP, SIG_IGN)
+
 let barSize = NSSize(width: 1000, height: 30)
 let lyricsBarId = "com.crispy.lyricsbar"
 
@@ -54,7 +58,8 @@ final class BarView: NSView {
         content.frame = bounds
         addSubview(content)
         toastView.wantsLayer = true
-                toastView.layer?.cornerRadius = 7
+        toastView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor     // a frosted capsule, like a pill group
+        toastView.layer?.cornerRadius = 7
         toastView.alphaValue = 0
         toastLabel.lineBreakMode = .byTruncatingTail
         toastLabel.alignment = .center
@@ -210,6 +215,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         PluginHost.shared.bar = view
         PluginHost.shared.changed = { [weak self] in self?.updateStatusItem() }
         MediaBridge.shared.changed = { [weak self] in self?.updateStatusItem() }
+        Launcher.shared.changed = { [weak self] in self?.updateStatusItem() }
 
         if ProcessInfo.processInfo.environment["GOOBBAR_PREVIEW"] == "1" {
             let w = NSWindow(contentRect: NSRect(x: 200, y: 200, width: barSize.width, height: barSize.height),
@@ -219,7 +225,9 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
             w.title = "GoobBar preview"
             previewWindow = w
         }
+        #if GOOB_DEBUG_HOOKS
         DebugHooks.install(view)
+        #endif
         bar.delegate = self
         bar.defaultItemIdentifiers = [mainId]
         tray = NSCustomTouchBarItem(identifier: trayId)
@@ -246,6 +254,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(present), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(present), name: NSWorkspace.didWakeNotification, object: nil)
+        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in MediaBridge.shared.refreshStates("woke from sleep") }
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(wallpaperChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
@@ -375,21 +384,37 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         var ids: [String] = []
         for e in Launcher.shared.available() where !ids.contains(e.id) { ids.append(e.id) }
         for s in connected where !ids.contains(s.pluginId) { ids.append(s.pluginId) }
+        for id in cfg.approved.keys.sorted() where !ids.contains(id) { ids.append(id) }
         for id in ids {
             let name = connected.first { $0.pluginId == id }?.name ?? Launcher.shared.available().first { $0.id == id }?.name ?? id
-            let i = plugins.addItem(withTitle: name, action: #selector(togglePlugin(_:)), keyEquivalent: "")
-            i.target = self; i.representedObject = id
-            i.state = cfg.pluginsOff.contains(id) ? .off : .on
+            let status = Launcher.shared.statusText(id)
+            let item = plugins.addItem(withTitle: "\(name): \(status)", action: nil, keyEquivalent: "")
+            item.state = cfg.pluginsOff.contains(id) ? .off : .on
+            item.submenu = pluginMenu(id, status: status)
         }
         if ids.isEmpty { plugins.addItem(withTitle: "None", action: nil, keyEquivalent: "").isEnabled = false }
-        if !PluginHost.shared.refused.isEmpty {
+        let waiting = PluginHost.shared.waiting
+        if !waiting.isEmpty || !cfg.denied.isEmpty {
             plugins.addItem(.separator())
             plugins.addItem(withTitle: "Other plugins", action: nil, keyEquivalent: "").isEnabled = false
-            for r in PluginHost.shared.refused.values.sorted(by: { $0.identifier < $1.identifier }) {
+            for r in waiting {
                 let who = r.developer ?? (r.team == nil ? "not signed by a developer" : "team \(r.team!)")
-                let i = plugins.addItem(withTitle: "Allow \(r.identifier) (\(who))", action: #selector(approvePlugin(_:)), keyEquivalent: "")
-                i.target = self; i.representedObject = r.identifier
-                i.isEnabled = r.requirement != nil
+                let sub = NSMenu()
+                let allow = sub.addItem(withTitle: "Allow", action: #selector(approvePlugin(_:)), keyEquivalent: "")
+                allow.target = self; allow.representedObject = r.identifier; allow.isEnabled = r.requirement != nil
+                let deny = sub.addItem(withTitle: "Deny", action: #selector(denyPlugin(_:)), keyEquivalent: "")
+                deny.target = self; deny.representedObject = r.identifier
+                plugins.addItem(withTitle: "\(r.identifier) (\(who)), waiting", action: nil, keyEquivalent: "").submenu = sub
+            }
+            for id in cfg.denied.sorted() {
+                let sub = NSMenu()
+                if PluginHost.shared.refused[id]?.requirement != nil {
+                    let allow = sub.addItem(withTitle: "Allow", action: #selector(approvePlugin(_:)), keyEquivalent: "")
+                    allow.target = self; allow.representedObject = id
+                }
+                let forget = sub.addItem(withTitle: "Forget (ask again next time)", action: #selector(forgetDenied(_:)), keyEquivalent: "")
+                forget.target = self; forget.representedObject = id
+                plugins.addItem(withTitle: "\(id), denied", action: nil, keyEquivalent: "").submenu = sub
             }
         }
         m.addItem(withTitle: "Plugins", action: nil, keyEquivalent: "").submenu = plugins
@@ -418,20 +443,53 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         m.addItem(withTitle: "Quit GoobBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
+    /// One plugin's submenu: on/off, its status, "Start Again" after repeated crashes, its grants, and for an
+    /// approved third-party plugin "Revoke Approval".
+    func pluginMenu(_ id: String, status: String) -> NSMenu {
+        let sub = NSMenu()
+        let on = sub.addItem(withTitle: "On", action: #selector(togglePlugin(_:)), keyEquivalent: "")
+        on.target = self; on.representedObject = id; on.state = cfg.pluginsOff.contains(id) ? .off : .on
+        sub.addItem(withTitle: status, action: nil, keyEquivalent: "").isEnabled = false
+        if Launcher.shared.status(id) == .stoppedAfterCrashes {
+            let again = sub.addItem(withTitle: "Start Again", action: #selector(startAgain(_:)), keyEquivalent: "")
+            again.target = self; again.representedObject = id
+        }
+        sub.addItem(.separator())
+        sub.addItem(withTitle: "Allowed to", action: nil, keyEquivalent: "").isEnabled = false
+        let have = grantsFor(id)
+        for (g, title) in [("toast", "Show messages"), ("topic:media", "Read what is playing"),
+                           ("topic:media:command", "Control playback"), ("takeover", "Take the whole bar"),
+                           ("surface", "Draw its own pictures")] {
+            let i = sub.addItem(withTitle: title, action: #selector(toggleGrant(_:)), keyEquivalent: "")
+            i.target = self; i.representedObject = [id, g]; i.state = have.contains(g) ? .on : .off
+        }
+        if cfg.approved[id] != nil {
+            sub.addItem(.separator())
+            let r = sub.addItem(withTitle: "Revoke Approval", action: #selector(revokePlugin(_:)), keyEquivalent: "")
+            r.target = self; r.representedObject = id
+        }
+        return sub
+    }
+
     @objc func togglePlugin(_ i: NSMenuItem) {
         guard let id = i.representedObject as? String else { return }
         if cfg.pluginsOff.contains(id) {
             ConfigStore.shared.c.pluginsOff.removeAll { $0 == id }
-            Launcher.shared.reset(id)
+            Launcher.shared.startAgain(id)
         } else {
             ConfigStore.shared.c.pluginsOff.append(id)
             Launcher.shared.stop(id)
             PluginHost.shared.disconnect(id)
         }
     }
-    @objc func approvePlugin(_ i: NSMenuItem) {
-        guard let id = i.representedObject as? String, let r = PluginHost.shared.refused[id] else { return }
-        PluginHost.shared.approve(r)
+    @objc func approvePlugin(_ i: NSMenuItem) { if let id = i.representedObject as? String { PluginHost.shared.approve(id) } }
+    @objc func denyPlugin(_ i: NSMenuItem) { if let id = i.representedObject as? String { PluginHost.shared.deny(id) } }
+    @objc func forgetDenied(_ i: NSMenuItem) { if let id = i.representedObject as? String { ConfigStore.shared.c.denied.removeAll { $0 == id } } }
+    @objc func revokePlugin(_ i: NSMenuItem) { if let id = i.representedObject as? String { PluginHost.shared.revoke(id) } }
+    @objc func startAgain(_ i: NSMenuItem) { if let id = i.representedObject as? String { Launcher.shared.startAgain(id) } }
+    @objc func toggleGrant(_ i: NSMenuItem) {
+        guard let p = i.representedObject as? [String], p.count == 2 else { return }
+        PluginHost.shared.setGrant(p[0], p[1], i.state != .on)
     }
     @objc func toggleSource(_ i: NSMenuItem) {
         guard let id = i.representedObject as? String else { return }

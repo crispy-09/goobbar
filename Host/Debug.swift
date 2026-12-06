@@ -1,6 +1,7 @@
 // Debug.swift: testing without a finger, the way LyricsBar does it. Write a command to
 // ~/Library/Application Support/GoobBar/debug.cmd, then `pkill -HUP -x GoobBar`; output goes to debug.out there.
-// Nothing here appears in the UI.
+// Nothing here appears in the UI. Compiled only into development builds (build.sh passes GOOB_DEBUG_HOOKS unless
+// RELEASE=1); a release build has none of it and ignores SIGHUP.
 //
 //   tap <plugin> <item>          a tap (or a button press) on an item, as if touched
 //   hold <plugin> <item>         a hold
@@ -8,9 +9,17 @@
 //   seek <plugin> <item> <f>     a seek bar let go at fraction f
 //   dump                         the regions, their frames and items, to debug.out
 //   toast <text>                 a toast
+//   stamp                        the host's clock in ms, written from the main thread (for measuring how long
+//                                the main thread takes to get to it)
+//   approve|deny|revoke <id>     what the menu's "Allow", "Deny" and "Revoke Approval" do
+//   grant <id> <grant> on|off    what a grant's switch in the menu does
+//   startagain <id>              the menu's "Start Again"
+//   clockjump                    what a wake or a clock jump does: getState to every source
 //
 // <plugin> is a plugin id, or `media` for dev.goob.bar.media.
 import AppKit
+
+#if GOOB_DEBUG_HOOKS
 
 enum DebugHooks {
     static let cmd = ConfigStore.dir.appendingPathComponent("debug.cmd").path
@@ -63,6 +72,21 @@ enum DebugHooks {
             }
             write("ok")
         case "toast": bar?.toast(w.dropFirst().joined(separator: " "), symbol: nil, seconds: 3); write("ok")
+        case "stamp": write(String(format: "%.0f", Date().timeIntervalSince1970 * 1000))
+        case "approve", "deny", "revoke", "startagain":
+            guard w.count >= 2 else { write("which plugin?"); return }
+            let id = w[1] == "media" ? "dev.goob.bar.media" : w[1]
+            switch verb {
+            case "approve": PluginHost.shared.approve(id)
+            case "deny": PluginHost.shared.deny(id)
+            case "revoke": PluginHost.shared.revoke(id)
+            default: Launcher.shared.startAgain(id)
+            }
+            write("ok")
+        case "grant":
+            guard w.count >= 4 else { write("grant <id> <grant> on|off"); return }
+            PluginHost.shared.setGrant(w[1], w[2], w[3] == "on"); write("ok")
+        case "clockjump": MediaBridge.shared.refreshStates("debug hook"); write("ok")
         case "dump": write(dump())
         default: write("unknown command")
         }
@@ -71,11 +95,11 @@ enum DebugHooks {
     static func dump() -> String {
         var s = "presented content=\(bar?.content.frame ?? .zero) window=\(bar?.window?.frame ?? .zero)\n"
         for sess in PluginHost.shared.sessions {
-            s += "\(sess.pluginId) \(sess.greeted ? "greeted" : "-") region=\(sess.region.map { "\($0)" } ?? "none") frame=\(sess.view.frame) hidden=\(sess.view.isHidden) topics=\(sess.topics.sorted())\n"
+            s += "\(sess.pluginId) \(sess.greeted ? "greeted" : "-") grants=\(sess.grants.sorted()) dropped=\(sess.dropped) region=\(sess.region.map { "\($0)" } ?? "none") frame=\(sess.view.frame) hidden=\(sess.view.isHidden) topics=\(sess.topics.sorted())\n"
             func items(_ l: ItemList, _ indent: String) {
                 for v in l.views {
                     var line = "\(indent)\(v.kind) \(v.id) frame=\(v.frame) hidden=\(v.isHidden)"
-                    if let t = v as? TextItem { line += " text=\"\(t.label.stringValue)\"" }
+                    if let t = v as? TextItem { line += " text=\"\(t.label.stringValue)\" dx=\(t.dragOffset) label=\(t.label.frame)" }
                     if let t = v as? TimeItem { line += " time=\(t.label.stringValue)" }
                     if let p = v as? ProgressItem { line += String(format: " fraction=%.3f", p.fraction) }
                     if let i = v as? ImageItem { line += " image=\(i.image.image != nil)" }
@@ -88,7 +112,9 @@ enum DebugHooks {
         for l in MediaBridge.shared.links.values {
             s += "source \(l.id) welcomed=\(l.welcomed) caps=\(l.capabilities) last=\(l.last.keys.sorted())\n"
         }
-        s += "problems=\(MediaBridge.shared.problems) refused=\(PluginHost.shared.refused.keys.sorted())\n"
+        for e in Launcher.shared.available() { s += "launcher \(e.id): \(Launcher.shared.statusText(e.id))\n" }
+        s += "problems=\(MediaBridge.shared.problems) refused=\(PluginHost.shared.refused.keys.sorted()) approved=\(cfg.approved.keys.sorted()) denied=\(cfg.denied)\n"
         return s
     }
 }
+#endif

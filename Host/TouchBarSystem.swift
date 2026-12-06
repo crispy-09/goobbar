@@ -11,7 +11,9 @@ enum TouchBarSystem {
         for s in ["DFRElementSetControlStripPresenceForIdentifier", "DFRSystemModalShowsCloseBoxWhenFrontMost"] where dlsym(dfr, s) == nil { m.append(s) }
         for s in ["presentSystemModalTouchBar:placement:systemTrayItemIdentifier:", "minimizeSystemModalTouchBar:", "dismissSystemModalTouchBar:"]
             where class_getClassMethod(NSTouchBar.self, NSSelectorFromString(s)) == nil { m.append("NSTouchBar." + s) }
-        if !NSTouchBarItem.responds(to: NSSelectorFromString("addSystemTrayItem:")) { m.append("NSTouchBarItem.addSystemTrayItem:") }
+        for s in ["addSystemTrayItem:", "removeSystemTrayItem:"] where !NSTouchBarItem.responds(to: NSSelectorFromString(s)) {
+            m.append("NSTouchBarItem." + s)
+        }
         return m
     }
 

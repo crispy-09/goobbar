@@ -6,7 +6,8 @@
 // one clear point, no shadow), holding an ordinary text view, so the input methods, paste and the editing keys
 // all work as in any field; the bar only mirrors that text view. Return (or the send button) sends the text back;
 // Escape, ✕, another window taking the keyboard, the screen locking or the time running out cancels. One question
-// at a time, at most one per plugin every 10 s, and 30 s of quiet after one is turned down; the text view is the
+// at a time, at most one per plugin every 10 s, and 30 s of quiet after one is turned down (for a third-party plugin
+// doubling with each one turned down or timed out, and its untouched question gone after 20 s); the text view is the
 // host's, so a plugin never gets keystrokes it wasn't given (docs/plugin-protocol.md, "Asking for text").
 import AppKit
 
@@ -205,6 +206,14 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private var round = 0
 
     static let minInterval = 10.0, cooldown = 30.0
+    /// A third-party plugin's question that nobody touched goes after this long (its `seconds` are for typing).
+    static let untouchedWait = 20.0
+    /// A third-party plugin whose questions keep being turned down (✕, Escape, going elsewhere) or left to time out
+    /// waits longer each time: 30 s, 1, 2, 4, 8, then 16 min; an answer, or 30 min without another, starts it afresh.
+    static let maxCooldown = 960.0, strikesForgotten = 1800.0
+    private var strikes: [String: (count: Int, at: Date)] = [:]
+    /// When the open question's time is up (its `seconds` from when it was asked).
+    private var deadline = Date.distantFuture
     /// How long after the user's touch on the item named in its `after` a first-party plugin's `ask` goes straight
     /// to typing.
     static let touchWindow = 1.5
@@ -227,10 +236,10 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         prompt = oneLine(capped(m.str("prompt") ?? "", 200))
         placeholder = oneLine(capped(m.str("placeholder") ?? "", 100))
         initial = capped(m.str("text") ?? "", 1000)
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: m.num("seconds", in: 10...300) ?? 120, repeats: false) { [weak self] _ in
-            self?.finish(nil, reason: "timeout")
-        }
+        // the question has its `seconds` in all; a third-party one that waits untouched goes sooner, and once
+        // Reply is touched the rest of its time is for typing (never past `seconds`: the plugin waits that long)
+        deadline = now + (m.num("seconds", in: 10...300) ?? 120)
+        arm(isFirstParty(s.pluginId) ? deadline : min(deadline, now + Self.untouchedWait))
         // The keyboard moves only after the user's own touch on the bar. For GoobBar's own plugins the touch on
         // the plugin's Reply button that led here counts: the `ask` names that item in `after`, and the host
         // delivered a tap or press on that very item a moment ago. Anything else (no `after`, a touch on another
@@ -239,6 +248,12 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let after = m.str("after")
         if isFirstParty(s.pluginId), let after, !after.isEmpty, s.lastTouchItem == after,
            now.timeIntervalSince(s.lastTouch) < Self.touchWindow, canType { reply() } else { show() }
+    }
+    private func arm(_ until: Date) {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: max(0.1, until.timeIntervalSinceNow), repeats: false) { [weak self] _ in
+            self?.finish(nil, reason: "timeout")
+        }
     }
     private func oneLine(_ s: String) -> String { s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ") }
 
@@ -269,6 +284,7 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
     @objc func reply() {
         guard asker != nil, phase == .onBar, canType else { return }
         phase = .typing
+        arm(deadline)
         if catcher == nil { makeCatcher() }
         guard let c = catcher else { return }
         input.string = initial
@@ -387,7 +403,21 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         let s = asker, m = request
         asker = nil
         timer?.invalidate(); timer = nil
-        if text == nil, reason != "replaced", let id = s?.pluginId { quietUntil[id] = Date() + Self.cooldown }
+        if let id = s?.pluginId {
+            let now = Date()
+            if text != nil { strikes[id] = nil }
+            else if reason != "replaced" {
+                // turned down or left to time out: a third-party plugin waits longer each time; anything else
+                // (the screen locked, the bar handed back) is the usual pause
+                var wait = Self.cooldown
+                if (reason == "timeout" || reason == "cancelled") && !isFirstParty(id) {
+                    let before = strikes[id].flatMap { now.timeIntervalSince($0.at) < Self.strikesForgotten ? $0.count : nil } ?? 0
+                    strikes[id] = (before + 1, now)
+                    wait = min(Self.maxCooldown, Self.cooldown * pow(2, Double(before)))
+                }
+                quietUntil[id] = now + wait
+            }
+        }
         close()
         guard let s else { return }
         if let text { s.reply(m, ["type": "answer", "text": capped(text, 1000)]) }
@@ -415,7 +445,7 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
     var debugState: String {
         let line = PluginHost.shared.bar?.askView
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
-        return "asking=\(isAsking) askOnBar=\(phase == .onBar && (PluginHost.shared.bar?.askShown ?? false)) typing=\(phase == .typing) key=\(catcher?.isKeyWindow ?? false) front=\(front) askLabel=\"\(isAsking ? line?.labelText ?? "" : "")\" typed=\"\(input.string)\" sel=\(input.selectedRange().location)+\(input.selectedRange().length) \(line?.line.state ?? "")"
+        return "asking=\(isAsking) askOnBar=\(phase == .onBar && (PluginHost.shared.bar?.askShown ?? false)) typing=\(phase == .typing) key=\(catcher?.isKeyWindow ?? false) front=\(front) askLabel=\"\(isAsking ? line?.labelText ?? "" : "")\" typed=\"\(input.string)\" sel=\(input.selectedRange().location)+\(input.selectedRange().length) \(line?.line.state ?? "") askLeft=\(isAsking ? Int((timer?.fireDate.timeIntervalSinceNow ?? 0).rounded()) : 0)"
     }
     /// A key press delivered the way the window server's are: through the application to the key window.
     func debugKey(_ chars: String, code: UInt16, flags: NSEvent.ModifierFlags = []) -> Bool {
@@ -426,7 +456,13 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         NSApp.sendEvent(e)
         return true
     }
-    func debugForget() { lastAsked = [:]; quietUntil = [:] }
+    func debugForget() { lastAsked = [:]; quietUntil = [:]; strikes = [:] }
+    /// `askquiet [clear]`: a plugin's strikes and how long it must still wait (clear: the wait and the 10 s, not the strikes).
+    func debugQuiet(_ id: String, clear: Bool) -> String {
+        let r = "strikes=\(strikes[id]?.count ?? 0) quiet=\(Int((quietUntil[id]?.timeIntervalSinceNow ?? 0).rounded()))"
+        if clear { quietUntil[id] = nil; lastAsked[id] = nil }
+        return r
+    }
     func debugAnswer(_ text: String?) {
         guard asker != nil else { return }
         if let text { finish(text, reason: nil) } else { finish(nil, reason: "cancelled") }

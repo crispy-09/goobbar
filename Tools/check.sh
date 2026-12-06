@@ -2,7 +2,7 @@
 # Tools/check.sh [build-dir]: the security and robustness checks from the review, run live against a second,
 # preview-only host with its own folder (GOOBBAR_HOME), so it can run beside the GoobBar on the Touch Bar.
 # Needs a development build (`./build.sh build/dev`). Prints PASS/FAIL per check and exits non-zero on a failure.
-# Sections 4b and 16 take the keyboard for a moment (eight times and once) (a reply typed on the bar), and 4b brings
+# Sections 4b, 16 and 21 take the keyboard for a moment (eight times, once and once) (a reply typed on the bar), and 4b brings
 # Finder forward twice (and the app that was in front back after): don't type meanwhile.
 # Leaves nothing behind: the host, the test source and the probes are stopped and the folder removed.
 set -u
@@ -467,6 +467,31 @@ tx=$(print -r -- "$d" | sed -n 's/.*toastFrame=(\([0-9.]*\),.*/\1/p'); gx=$(prin
 expect "grep -q 'TOASTS ok=6 busy=0' '$H/tf.log'" "GoobBar's own plugins may show a few more"
 expect "print -r -- \"\$d\" | grep -q 'toast=\"toast 6\" toastShown=true wide=false .*guardAbove=true' && (( tx >= $gx ))" "during a takeover even a first-party toast without a region stays beside the host's ✕ and signed name, drawn under them (toast at $tx, guard ends at $gx)"
 kill $TB 2>/dev/null; sleep 4
+
+print "== 21: a third-party plugin's question: gone sooner untouched, and a longer wait each time one is turned down (takes the keyboard once)"
+qstate() { hook dump | grep '^takeover=' }
+qleft() { qstate | sed -n 's/.*askLeft=\([0-9-]*\).*/\1/p' }
+qbanner() { hook takeoverforget > /dev/null; "$B/GoobProbe" banner normal 30 hold ask > "$H/q.log" 2>&1 & QP=$!; waitfor "$H/q.log" "takeover normal: true"; sleep 0.5 }
+hook grant dev.goob.probe ask on > /dev/null; hook askforget > /dev/null
+qbanner
+l=$(qleft)
+expect "qstate | grep -q 'askOnBar=true' && (( l > 0 && l <= 20 ))" "asked for 120 s, a third-party question waits untouched on the bar for 20 s at most (${l} s left)"
+hook askopen > /dev/null; sleep 0.7; l=$(qleft)
+expect "qstate | grep -q 'typing=true' && (( l > 100 && l <= 120 ))" "once Reply is touched, the rest of its 120 s is for typing (${l} s left)"
+hook key escape > /dev/null; sleep 0.4
+q=$(hook askquiet dev.goob.probe clear)
+expect "[[ \$q == 'strikes=1 quiet='(29|30) ]]" "turned down once: it waits 30 s ($q)"
+kill $QP 2>/dev/null; sleep 0.3
+qbanner; hook askdismiss > /dev/null; sleep 0.3
+q=$(hook askquiet dev.goob.probe clear)
+expect "[[ \$q == 'strikes=2 quiet='(59|60) ]]" "twice: 60 s ($q)"
+kill $QP 2>/dev/null; sleep 0.3
+qbanner
+waitfor "$H/q.log" "answer: none"
+q=$(hook askquiet dev.goob.probe)
+expect "[[ \$q == 'strikes=3 quiet='(11[0-9]|120) ]]" "left untouched, it went after 20 s, and that counts too: 120 s ($q)"
+kill $QP 2>/dev/null
+hook askforget > /dev/null; hook grant dev.goob.probe ask off > /dev/null
 
 alive || fail "the host is still running at the end"
 print

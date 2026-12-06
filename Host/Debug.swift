@@ -41,6 +41,8 @@
 //   strip slide <id> <d>         a finger slid across a level's button, d as a fraction of the range (0.1, -0.1)
 //   strip set <f>                the open slider moved to f (0–1)
 //   strip place <id> <place>     what the settings do: bar, more or off
+//   askquiet <id> [clear]        a plugin's strikes (questions turned down or timed out) and its wait before it may
+//                                ask again, in s; clear ends the wait (not the strikes)
 //   takeoverforget | askforget   forgets the pauses plugins must take between takeovers, or between questions
 //                                (for the checks)
 //   settingsjs <script>          runs a line of script in the settings page, its result to debug.out
@@ -201,6 +203,7 @@ enum DebugHooks {
         case "takeoverclose": Takeover.shared.closeByUser(); write("ok")
         case "takeoverforget": Takeover.shared.debugForget(); write("ok")
         case "askforget": Ask.shared.debugForget(); write("ok")
+        case "askquiet": write(Ask.shared.debugQuiet(w.count > 1 ? w[1] : "dev.goob.probe", clear: w.count > 2 && w[2] == "clear"))
         case "answer": Ask.shared.debugAnswer(w.count > 1 ? w.dropFirst().joined(separator: " ") : nil); write("ok")
         case "settingsjs":
             // runs a line of script in the settings page (to click its controls without a pointer)

@@ -53,13 +53,18 @@ final class MediaBridge {
     private(set) var problems: [String: String] = [:]
     var changed: (() -> Void)?
     private var folder: URL?
+    /// Why no source can be used at all (an ad hoc copy, no usable runtime folder), for the menu.
+    private(set) var folderProblem: String?
     /// The protocol versions GoobBar speaks.
     static let protocols = [1]
     /// Sources that refused `hello` with `protocol`: not tried again until their descriptor changes (id → descriptor).
     private var protocolRefused: [String: Data] = [:]
 
     func start() {
-        folder = GoobRuntime.folder()
+        let f = GoobRuntime.folderOrProblem()
+        folder = f.url
+        folderProblem = f.problem
+        if let p = f.problem { NSLog("GoobBar: no media sources: %@", p) }
         scan()
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.scan(); self?.keepAlive(); self?.watchClock() }
         NotificationCenter.default.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in
@@ -95,7 +100,13 @@ final class MediaBridge {
     private(set) var found: [String: (name: String, kind: String)] = [:]
 
     private func scan() {
-        guard let folder else { return }
+        guard let folder else {
+            // keep trying: the folder can become usable (fixed permissions) while GoobBar runs
+            let f = GoobRuntime.folderOrProblem()
+            if f.problem != folderProblem { folderProblem = f.problem; changed?() }
+            if let u = f.url { self.folder = u; scan() }
+            return
+        }
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         var seen: [String: (name: String, kind: String, socket: String, protocols: [Int], data: Data)] = [:]
         for f in files where f.pathExtension == "json" {
@@ -130,6 +141,10 @@ final class MediaBridge {
         }
         for (id, s) in seen where cfg.sourceOn(id) && !Set(s.protocols).isDisjoint(with: Self.protocols) && protocolRefused[id] == nil {
             let path = folder.appendingPathComponent(s.socket).path
+            guard UnixSocket.address(path) != nil else {
+                problems[id] = "Can't be reached: the path to the Goob runtime folder is too long (a user name over 29 bytes)"
+                continue
+            }
             let l: SourceLink
             if let have = links[id], have.socketPath == path { l = have; l.name = s.name; l.kind = s.kind }
             else { links[id]?.conn?.hangUp(); l = SourceLink(id: id, name: s.name, kind: s.kind, socketPath: path); links[id] = l }
@@ -141,18 +156,21 @@ final class MediaBridge {
 
     private func connect(_ l: SourceLink) {
         l.connecting = true
+        let name = l.name, path = l.socketPath               // read here, on the main thread
         DispatchQueue.global(qos: .utility).async { [self] in
             var conn: LineConnection?
             var problem: String?
             var signer: String?
-            if let fd = UnixSocket.connect(l.socketPath) {
-                if let who = Trust.peer(of: fd, among: sourceApps) { conn = LineConnection(fd: fd); signer = who.identifier }
+            if let fd = UnixSocket.connect(path) {
+                if let who = Trust.peer(of: fd, among: sourceApps) { conn = Self.sourceConnection(fd); signer = who.identifier }
                 else {
                     if !Trust.strict { problem = "GoobBar isn't signed by a developer" }
-                    else if Trust.updatedWhileRunning(fd, among: sourceApps) != nil { problem = "\(l.name) was updated while it was running; quit and reopen it" }
+                    else if Trust.updatedWhileRunning(fd, among: sourceApps) != nil { problem = "\(name) was updated while it was running; quit and reopen it" }
                     else { problem = "Not one of the Goob apps signed by this developer" }
                     close(fd)
                 }
+            } else {
+                problem = "Not answering"                       // descriptor there, socket refused: tried again later
             }
             DispatchQueue.main.async {
                 l.connecting = false
@@ -169,7 +187,13 @@ final class MediaBridge {
                         l.conn?.hangUp()
                     }
                     guard r.str("type") == "welcome" else {
-                        if r.str("code") == "protocol" { self.protocolRefused[l.id] = l.descriptor }   // until the descriptor changes
+                        if r.str("code") == "protocol" {
+                            self.protocolRefused[l.id] = l.descriptor                                  // until the descriptor changes
+                            // which side needs updating, from the versions the source says it speaks
+                            let theirs = (r.list("supported") ?? []).compactMap { ($0 as? NSNumber)?.intValue }
+                            refuse((theirs.max() ?? 0) > Self.protocols.max()! ? "GoobBar needs updating to use \(l.name)" : "\(l.name) needs updating")
+                            return
+                        }
                         refuse(r.str("message").map { capped($0, 200) } ?? "Refused the connection"); return
                     }
                     guard let v = r.num("protocol"), Self.protocols.contains(Int(exactly: v) ?? -1) else {
@@ -220,12 +244,13 @@ final class MediaBridge {
     }
 
     /// A `state`, `queue` or `lyrics` from a source (an event, or the reply to `getState`): cleaned, kept, passed on.
-    private func received(_ l: SourceLink, _ raw: JSON) {
-        let m = SourceCleaner.message(raw)
+    private func received(_ l: SourceLink, _ m: JSON) {
         guard let type = m.str("type") else { return }
         if type == "queue", let old = l.last["queue"]?.num("revision"), let new = m.num("revision"), new < old { return }
         l.last[type] = m
-        broadcast(["type": "topic", "topic": "media", "from": l.id, "msg": m])
+        // to each plugin, only the latest of each kind waits to be written: a plugin that reads slowly (or a
+        // source that sends too much) can't build a backlog
+        for s in subscribers() { s.conn.sendLatest("media/\(l.id)/\(type)", ["type": "topic", "topic": "media", "from": l.id, "msg": m]) }
     }
 
     /// The contract's reply times, plus one second.
@@ -277,7 +302,7 @@ final class MediaBridge {
     func snapshot(to s: PluginSession) {
         s.conn.send(publisherList())
         for l in links.values where l.welcomed {
-            for t in ["state", "queue", "lyrics"] { if let m = l.last[t] { s.conn.send(["type": "topic", "topic": "media", "from": l.id, "msg": m]) } }
+            for t in ["state", "queue", "lyrics"] { if let m = l.last[t] { s.conn.sendLatest("media/\(l.id)/\(t)", ["type": "topic", "topic": "media", "from": l.id, "msg": m]) } }
         }
     }
 
@@ -285,6 +310,47 @@ final class MediaBridge {
     func request(to id: String, _ msg: JSON, _ reply: @escaping (JSON) -> Void) {
         guard let l = links[id], l.welcomed else { reply(["type": "error", "code": "notFound", "message": "That source isn't connected"]); return }
         var m = msg; m["id"] = nil; m["re"] = nil
-        send(l, m) { r in var r = SourceCleaner.message(r); r["re"] = nil; r["timedOut"] = nil; reply(r) }
+        // artwork: from the host's cache when it has it, and one request to the source for any number of askers
+        if m.str("type") == "getArtwork", let art = m.str("artworkId") {
+            let key = "\(id)\n\(art)\n\(m.num("maxSize").map { String(Int($0)) } ?? "")"
+            if let hit = artCache[key] { artCache[key]?.used = Date(); reply(hit.reply); return }
+            if artWaiting[key] != nil { artWaiting[key]!.append(reply); return }
+            artWaiting[key] = [reply]
+            send(l, m) { [weak self] r in
+                var r = r; r["re"] = nil; r["timedOut"] = nil
+                guard let self else { return }
+                if r.str("type") == "artwork", let d = r.str("data") { self.cacheArt(key, r, d.utf8.count) }
+                for w in self.artWaiting.removeValue(forKey: key) ?? [] { w(r) }
+            }
+            return
+        }
+        send(l, m) { r in var r = r; r["re"] = nil; r["timedOut"] = nil; reply(r) }
+    }
+
+    // artwork replies, 8 MB of them, least recently used out first
+    private var artCache: [String: (reply: JSON, bytes: Int, used: Date)] = [:]
+    private var artWaiting: [String: [(JSON) -> Void]] = [:]
+    private func cacheArt(_ key: String, _ r: JSON, _ bytes: Int) {
+        guard bytes <= 1 << 20 else { return }
+        artCache[key] = (r, bytes, Date())
+        var total = artCache.values.reduce(0) { $0 + $1.bytes }
+        while total > 8 << 20, let old = artCache.min(by: { $0.value.used < $1.value.used }) { total -= old.value.bytes; artCache[old.key] = nil }
+    }
+
+    /// A connection to a source, with what protects the host from it on the reading thread: everything is
+    /// cleaned there (SourceCleaner); `state`, `queue` and `lyrics` events are coalesced to the latest of each
+    /// (at most 10 states and one of each of the others a second reach the main thread); other messages queue up to
+    /// 64 at a time, then reading pauses; past 400 messages or 8 MB a second lines are dropped unread, and 10 s of
+    /// that ends the connection.
+    static func sourceConnection(_ fd: Int32) -> LineConnection {
+        let c = LineConnection(fd: fd)
+        c.transform = SourceCleaner.message
+        c.coalesce = { m in
+            guard m["re"] == nil, let t = m.str("type"), ["state", "queue", "lyrics"].contains(t) else { return nil }
+            return (t, t == "state" ? 0.1 : 1)
+        }
+        c.rateLimit = .init(perSecond: 400, burst: 800, bytesPerSecond: 8_388_608, byteBurst: 16_777_216, disconnectAfter: 10)
+        c.backlog = 64
+        return c
     }
 }

@@ -41,6 +41,14 @@ GOOBBAR_PREVIEW=1 GOOB_CONFIG_DIR="$CFG" "$B/GoobBar.app/Contents/MacOS/GoobBar"
 sleep 5
 alive || { echo "the host didn't start"; cat "$H/host.log"; exit 2 }
 
+print "== 0: default grants: takeover and ask for GoobLink's plugins only"
+d=$(hook dump)
+expect "print -r -- \"\$d\" | grep '^dev.goob.bar.media greeted' | grep -v takeover | grep -vq '\"ask\"'" "the media plugin has neither takeover nor ask"
+expect "print -r -- \"\$d\" | grep -q '^defaults dev.goob.bar.visualizer=.*' && ! print -r -- \"\$d\" | grep '^defaults dev.goob.bar.visualizer=' | grep -qE 'takeover|\"ask\"'" "nor has the visualiser"
+expect "print -r -- \"\$d\" | grep '^defaults dev.goob.link.bar=' | grep takeover | grep -q '\"ask\"'" "GoobLink's bar plugin has both"
+# the first-party probe is signed as the visualiser: the user's switches give it the two for the checks below
+for g in takeover ask; do hook grant dev.goob.bar.visualizer $g on > /dev/null; done
+
 print "== 1, 10, 8: fast path"
 "$B/GoobProbeFirstParty" abuse fastpath > "$H/fp.log" 2>&1 &
 PP=$!
@@ -122,10 +130,19 @@ expect "print -r -- \"\$d\" | grep -q 'typing=true key=true front=true askLabel=
 hook key escape > /dev/null; sleep 0.4
 expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'asking=false askOnBar=false typing=false key=false'" "Escape cancels and lets go of the keyboard"
 kill $RP 2>/dev/null
-# a first-party plugin: the touch on its Reply button is the user's touch
+# a first-party plugin: only a touch on the item its ask names (after) counts as the user's touch
+replybannerx() { hook takeoverforget > /dev/null; hook askforget > /dev/null; "$B/GoobProbeFirstParty" banner normal 20 hold "$@" > "$H/rp.log" 2>&1 & RP=$!; waitfor "$H/rp.log" "takeover normal: true"; sleep 0.3 }
+replybannerx noafter
+hook finger 900 > /dev/null; sleep 0.8
+expect "grep -q 'reply pressed' '$H/rp.log' && state | grep -q 'askOnBar=true typing=false key=false'" "a first-party ask that names no item waits for the host's Reply"
+hook askdismiss > /dev/null; kill $RP 2>/dev/null
+replybannerx askontap
+hook finger 300 > /dev/null; sleep 0.8
+expect "grep -q 'tapped, asking' '$H/rp.log' && state | grep -q 'askOnBar=true typing=false key=false'" "a first-party ask after a touch on another item than the one it names waits for the host's Reply"
+hook askdismiss > /dev/null; kill $RP 2>/dev/null
 replybanner "$B/GoobProbeFirstParty"
 hook finger 900 > /dev/null; sleep 0.8
-expect "state | grep -q 'typing=true key=true front=true'" "a first-party plugin's Reply button goes straight to typing"
+expect "state | grep -q 'typing=true key=true front=true'" "a first-party plugin's Reply button (named in the ask's after) goes straight to typing"
 hook type "Hello thare" > /dev/null; hook key left > /dev/null; hook key left > /dev/null; hook key delete > /dev/null; hook type e > /dev/null
 d=$(state)
 expect "print -r -- \"\$d\" | grep -q 'typed=\"Hello there\" sel=9+0'" "keys sent to the hidden window are mirrored on the bar (typing, arrows, delete)"

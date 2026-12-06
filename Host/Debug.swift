@@ -244,6 +244,7 @@ enum DebugHooks {
         s += "folderProblem=\(MediaBridge.shared.folderProblem ?? "none") closedAtAccept=\(PluginHost.shared.closedAtAccept) sessions=\(PluginHost.shared.sessions.count)\n"
         for r in PluginHost.shared.waiting { s += "waiting \(r.signer): \(r.identifier)\(r.installed ? " (installed)" : "")\n" }
         for id in cfg.approved.keys.sorted() { s += "grants \(id)=\(grantsFor(id).sorted())\n" }
+        for id in firstPartyPlugins { s += "defaults \(id)=\(defaultGrants(id))\n" }
         return s
     }
 }

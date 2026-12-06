@@ -8,6 +8,15 @@ let firstPartyPlugins = ["dev.goob.bar.media", "dev.goob.bar.visualizer", "dev.g
 let allGrants = ["region", "toast", "takeover", "ask", "topic:media", "topic:media:command", "surface"]
 /// What an approved third-party plugin may do until the user turns more on.
 let thirdPartyDefaultGrants = ["region", "surface"]
+/// GoobLink's plugins: the only ones that show banners and ask for replies, so the only ones with `takeover` and
+/// `ask` by default. The media plugin and the visualiser get everything else (the user can still turn more on).
+let linkPlugins = ["dev.goob.link", "dev.goob.link.bar", "dev.gooblink.mac"]
+
+/// The grants a plugin has before the user changes any.
+func defaultGrants(_ id: String) -> [String] {
+    guard isFirstParty(id) else { return thirdPartyDefaultGrants }
+    return linkPlugins.contains(id) ? allGrants : allGrants.filter { $0 != "takeover" && $0 != "ask" }
+}
 
 /// Whether `id` counts as first-party (on the allowlist, and not a third-party plugin the user approved by that name).
 func isFirstParty(_ id: String) -> Bool { firstPartyPlugins.contains(id) && cfg.approved[id] == nil }
@@ -15,8 +24,7 @@ func isFirstParty(_ id: String) -> Bool { firstPartyPlugins.contains(id) && cfg.
 /// The grants a plugin has now: its defaults, plus what the user turned on, minus what the user turned off.
 /// `region` can't be taken away from a connected plugin (switching the plugin off does that).
 func grantsFor(_ id: String) -> Set<String> {
-    let defaults = isFirstParty(id) ? allGrants : thirdPartyDefaultGrants
-    return Set(defaults).union(cfg.grantsOn[id] ?? []).subtracting(cfg.grantsOff[id] ?? [])
+    return Set(defaultGrants(id)).union(cfg.grantsOn[id] ?? []).subtracting(cfg.grantsOff[id] ?? [])
         .intersection(allGrants).union(["region"])
 }
 
@@ -39,18 +47,22 @@ final class PluginSession {
     var dropped = 0, droppedOut = false
     private var topicRequestsWaiting = 0
     weak var host: PluginHost?
-    /// When the host last passed this plugin a tap or a press from the user (Ask.swift: a first-party plugin's
-    /// `ask` straight after one goes to typing without a second touch).
+    /// The last tap or press the host passed this plugin from the user: when, and on which item of its region (nil:
+    /// one of its strip buttons). Ask.swift: a first-party plugin's `ask` naming that item in `after` straight
+    /// after it goes to typing without a second touch.
     private(set) var lastTouch = Date.distantPast
+    private(set) var lastTouchItem: String?
     /// The buttons this plugin put in the host's strip (`stripButtons`).
     private(set) var stripButtons: [(id: String, symbol: String)] = []
     /// One of them was touched: a `press`, marked as coming from the strip.
     func stripPressed(_ id: String) {
-        lastTouch = Date()
+        lastTouch = Date(); lastTouchItem = nil
         conn.send(["type": "press", "item": id, "strip": true])
     }
     lazy var view = RegionView(emit: { [weak self] m in
-        if m.str("type") == "press" || (m.str("type") == "gesture" && m.str("kind") == "tap") { self?.lastTouch = Date() }
+        if m.str("type") == "press" || (m.str("type") == "gesture" && m.str("kind") == "tap") {
+            self?.lastTouch = Date(); self?.lastTouchItem = m.str("item")
+        }
         self?.conn.send(m)
     }, images: { [weak self] id in self?.image(id) })
 
@@ -781,7 +793,7 @@ final class PluginHost {
     /// Turns one grant on or off for a plugin; a connected plugin gets a `grants` event at once.
     func setGrant(_ id: String, _ grant: String, _ on: Bool) {
         guard allGrants.contains(grant), grant != "region" else { return }
-        let defaults = isFirstParty(id) ? allGrants : thirdPartyDefaultGrants
+        let defaults = defaultGrants(id)
         var c = cfg
         var onList = Set(c.grantsOn[id] ?? []), offList = Set(c.grantsOff[id] ?? [])
         if on { offList.remove(grant); if !defaults.contains(grant) { onList.insert(grant) } }

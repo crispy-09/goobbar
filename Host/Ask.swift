@@ -1,7 +1,7 @@
 // Ask.swift: `ask`, a line of text from the user for a plugin (a quick reply to a message), typed on the Touch Bar
 // itself. The host shows the question on the bar, marked as the host's and naming the plugin from its signature;
 // once the user has touched the bar for it (Reply on the question, or, for GoobBar's own plugins, the touch on
-// the plugin's button that led to the `ask`), the bar becomes a text line: the prompt, what is typed with a caret,
+// the plugin's button that led to the `ask`, named in its `after`), the bar becomes a text line: the prompt, what is typed with a caret,
 // a send button and ✕. The keyboard is taken by a window of the host's that shows nothing on screen (`KeyCatcher`:
 // one clear point, no shadow), holding an ordinary text view, so the input methods, paste and the editing keys
 // all work as in any field; the bar only mirrors that text view. Return (or the send button) sends the text back;
@@ -195,7 +195,8 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private var round = 0
 
     static let minInterval = 10.0, cooldown = 30.0
-    /// How long after the user's touch on one of its items a first-party plugin's `ask` goes straight to typing.
+    /// How long after the user's touch on the item named in its `after` a first-party plugin's `ask` goes straight
+    /// to typing.
     static let touchWindow = 1.5
     private var lastAsked: [String: Date] = [:]
     private var quietUntil: [String: Date] = [:]
@@ -221,10 +222,13 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
             self?.finish(nil, reason: "timeout")
         }
         // The keyboard moves only after the user's own touch on the bar. For GoobBar's own plugins the touch on
-        // the plugin's button that led here counts (the host delivered it a moment ago); anyone else's question
-        // waits on the bar for Reply.
+        // the plugin's Reply button that led here counts: the `ask` names that item in `after`, and the host
+        // delivered a tap or press on that very item a moment ago. Anything else (no `after`, a touch on another
+        // item, a strip button, anyone else's question) waits on the bar for the host's Reply.
         phase = .onBar
-        if isFirstParty(s.pluginId), now.timeIntervalSince(s.lastTouch) < Self.touchWindow, canType { reply() } else { show() }
+        let after = m.str("after")
+        if isFirstParty(s.pluginId), let after, !after.isEmpty, s.lastTouchItem == after,
+           now.timeIntervalSince(s.lastTouch) < Self.touchWindow, canType { reply() } else { show() }
     }
     private func oneLine(_ s: String) -> String { s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ") }
 

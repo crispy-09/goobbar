@@ -110,7 +110,7 @@ func runTrust() {
 
 // MARK: - banner: takeover and ask, as a notification plugin would use them
 
-/// `GoobProbe banner [normal|high] [seconds] [ask] [hold] [strip]`: no region of its own; takes the bar over with a
+/// `GoobProbe banner [normal|high] [seconds] [ask] [hold] [strip] [noafter] [askontap]`: no region of its own; takes the bar over with a
 /// banner, releases it after half the time (with `hold`: never by itself), and with `ask` asks for a reply first.
 /// A tap on the banner's text gives the bar back and shows a toast (what GoobLink's plugin does when a notification
 /// is opened on the phone); its Clear button only gives the bar back, and its Reply button gives the bar back and asks for a reply.
@@ -120,7 +120,8 @@ func runBanner() {
     p.region = nil
     let pri = args.count > 2 ? args[2] : "normal", secs = args.count > 3 ? Double(args[3]) ?? 6 : 6
     // an answer is confirmed with a toast, as GoobLink's plugin does ("Sent")
-    func ask() { p.ask(prompt: "Reply to the probe", placeholder: "Message") { t in say("answer: \(t.map { "\($0.utf8.count) bytes" } ?? "none")"); if t != nil { p.toast("Sent", symbol: "checkmark", seconds: 2) } } }
+    // (`noafter`: the ask doesn't name the Reply button, so it waits for the host's Reply even from a first-party probe)
+    func ask() { p.ask(prompt: "Reply to the probe", placeholder: "Message", after: args.contains("noafter") ? nil : "reply") { t in say("answer: \(t.map { "\($0.utf8.count) bytes" } ?? "none")"); if t != nil { p.toast("Sent", symbol: "checkmark", seconds: 2) } } }
     p.onWelcome = { g in
         say("welcome, grants \(g.sorted())")
         p.render([["kind": "symbol", "id": "s", "name": "bell.fill", "size": 14],
@@ -139,6 +140,8 @@ func runBanner() {
     }
     p.onGesture = { item, kind, _ in
         guard item == "t", kind == "tap" else { return }
+        // `askontap`: a tap on the text asks, naming the Reply button (which wasn't the item touched)
+        if args.contains("askontap") { say("tapped, asking"); p.release(); ask(); return }
         say("tapped"); p.release(); p.toast("Opened", symbol: "checkmark", seconds: 2)
     }
     p.onPress = { item in

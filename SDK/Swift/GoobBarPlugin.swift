@@ -240,9 +240,13 @@ final class GoobBarPlugin {
     /// An empty list takes them away.
     func stripButtons(_ items: [JSON]) { request(["type": "stripButtons", "items": items]) }
     /// A line of text from the user (a quick reply): the host shows `prompt` on the bar and the reply is typed there. `done`
-    /// gets the text, or nil when the user cancelled (or it timed out, or another plugin is asking).
-    func ask(prompt: String, placeholder: String = "", text: String = "", seconds: Double = 120, _ done: @escaping (String?) -> Void) {
-        request(["type": "ask", "prompt": prompt, "placeholder": placeholder, "text": text, "seconds": seconds], timeout: seconds + 5) { r in
+    /// gets the text, or nil when the user cancelled (or it timed out, or another plugin is asking). `after`: the id of
+    /// the item whose press led to this question (the plugin's own Reply button); for GoobBar's own plugins an `ask`
+    /// right after a press on that item goes straight to typing.
+    func ask(prompt: String, placeholder: String = "", text: String = "", seconds: Double = 120, after: String? = nil, _ done: @escaping (String?) -> Void) {
+        var m: JSON = ["type": "ask", "prompt": prompt, "placeholder": placeholder, "text": text, "seconds": seconds]
+        if let after { m["after"] = after }
+        request(m, timeout: seconds + 5) { r in
             done(r.str("type") == "answer" ? r.str("text") : nil)
         }
     }

@@ -50,7 +50,12 @@ var controlsUntil = Date.distantPast
 var titleCardUntil = Date.distantPast
 var lastTrackKey = ""
 var lineKey = ""
-var uploadedArt: Set<String> = []
+/// Covers uploaded to the host, oldest first. The host keeps a plugin's images within a budget (16 MB decoded) and
+/// drops the least recently used, so only the last three are counted on (three of the largest images the host
+/// keeps, 1024 × 1024, fit in the budget); an older one is fetched again (from the host's artwork cache) and
+/// uploaded again.
+var uploadedArt: [String] = []
+let uploadedArtKept = 3
 var artFor: [String: String] = [:]       // source id → image id uploaded for its current track
 var renderedLayout = ""
 
@@ -174,7 +179,9 @@ func fetchArt(_ s: Source) {
         guard r.str("type") == "artwork", let data = r.str("data"), let mime = r.str("mime") else { return }
         plugin.putImage(imageId, mime: mime, base64: data) { ok in
             guard ok else { return }
-            uploadedArt.insert(imageId)
+            uploadedArt.removeAll { $0 == imageId }
+            uploadedArt.append(imageId)
+            if uploadedArt.count > uploadedArtKept { uploadedArt.removeFirst(uploadedArt.count - uploadedArtKept) }
             if s.track?.obj("artwork")?.str("id") == artId { artFor[s.id] = imageId; refresh(force: true) }
         }
     }

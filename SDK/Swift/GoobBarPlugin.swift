@@ -57,6 +57,9 @@ final class GoobBarPlugin {
         return "anchor apple generic and identifier \"\(hostId)\" and certificate leaf[subject.OU] = \"\(t)\""
     }
     private var retryDelay = 3.0
+    /// Started by the host: failed attempts in a row (a host that is busy, or refusing connections for a moment,
+    /// isn't given up on at once), and whether the host turned us down (then there is no point trying again).
+    private var failures = 0, refusedByHost = false
     static var socketPath: String {
         if let p = ProcessInfo.processInfo.environment["GOOBBAR_SOCKET"] { return p }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -89,10 +92,12 @@ final class GoobBarPlugin {
                     guard r.str("type") == "welcome" else {
                         FileHandle.standardError.write("GoobBar refused: \(r.str("message") ?? "?")\n".data(using: .utf8)!)
                         self.retryDelay = 10                    // waiting for the user: don't knock every 3 s
+                        self.refusedByHost = true
                         self.onRefused?(r.str("code") ?? "", r.str("message") ?? "")
                         return
                     }
                     self.retryDelay = 3
+                    self.failures = 0; self.refusedByHost = false
                     self.connected = true
                     self.grants = Set((r.list("grants") as? [String]) ?? [])
                     self.onWelcome?(self.grants)
@@ -104,7 +109,15 @@ final class GoobBarPlugin {
     }
 
     private func retry() {
-        if launchedByHost { exit(0) }
+        if launchedByHost {
+            // the host starts us again if we exit; but a host that only couldn't take the connection just now (a
+            // flood of connections, a busy moment) is tried a few more times first, over about 10 s
+            let delays = [0.5, 1, 2, 3, 4]
+            if refusedByHost || failures >= delays.count { exit(0) }
+            failures += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + delays[failures - 1]) { [weak self] in self?.attempt() }
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay) { [weak self] in self?.attempt() }
     }
 
@@ -118,6 +131,7 @@ final class GoobBarPlugin {
         if let re = (m["re"] as? NSNumber)?.intValue, let cb = waiting.removeValue(forKey: re) { cb(m); return }
         switch m.str("type") {
         case "ping": if let id = m["id"] { send(["type": "ok", "re": id]) }
+        case "bye": if launchedByHost { exit(0) }          // the host is quitting: no point trying to reconnect
         case "size": onSize?(m.num("width") ?? 0, m.bool("shown") ?? true)
         case "gesture": onGesture?(m.str("item") ?? "", m.str("kind") ?? "", m.num("dx") ?? 0)
         case "press": onPress?(m.str("item") ?? "")

@@ -192,11 +192,11 @@ leave() {
 leave 0
 expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'typing=false key=false' && [[ \$(hook front) == com.apple.finder ]]" "leaving within the first moment cancels and nothing takes the keyboard back"
 kill $RP 2>/dev/null
-[[ "$prev" == com.* || "$prev" == org.* ]] && open -b "$prev"; sleep 0.5
+[[ -n "$prev" && "$prev" != none && "$prev" != com.apple.finder ]] && open -b "$prev"; sleep 0.5
 leave 1
 expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'typing=false key=false' && [[ \$(hook front) == com.apple.finder ]]" "leaving later cancels, and the app the user went to stays in front (the one before isn't brought back)"
 kill $RP 2>/dev/null
-[[ "$prev" == com.* || "$prev" == org.* ]] && open -b "$prev"; sleep 0.5
+[[ -n "$prev" && "$prev" != none && "$prev" != com.apple.finder ]] && open -b "$prev"; sleep 0.5
 # the SDK waits for an answer as long as the host holds the question: asked for 2 s, held for the least, 10 s
 hook takeoverforget > /dev/null; hook askforget > /dev/null
 "$B/GoobProbeFirstParty" banner normal 20 hold ask short > "$H/rp.log" 2>&1 & RP=$!

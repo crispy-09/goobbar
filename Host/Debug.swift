@@ -25,6 +25,7 @@
 //                                window that has the keyboard (not the window server: that the hardware keyboard
 //                                reaches that window is what `key=true front=true` in the dump says)
 //   key return|escape|delete|left|right|selectall|optreturn   one such key press
+//   bar hide|show                the strip's Regular Touch Bar button (the bar handed back), and Show on the Touch Bar
 //   answer [text]                answers the open question with text outright (none: cancels it)
 //   takeoverclose                ✕ on the bar during a takeover (as the user would)
 //   finger <x> [look]            a finger tap at x points from the bar's left edge, found the way a real touch is
@@ -164,6 +165,11 @@ enum DebugHooks {
             }
             write("ok")
         case "askopen": Ask.shared.reply(); write("ok")
+        case "bar":
+            // what the strip's Regular Touch Bar button and the menu's Show on the Touch Bar do
+            let app = NSApp.delegate as? App
+            if w.count > 1, w[1] == "hide" { app?.setBarHidden(true) } else { app?.showOnBar() }
+            write("ok")
         case "askdismiss": Ask.shared.dismiss(); write("ok")
         case "asksend": Ask.shared.send(); write("ok")
         case "type":

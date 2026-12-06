@@ -248,6 +248,9 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         if phase == .typing { finish(nil, reason: "cancelled") }
         PluginHost.shared.bar?.showAsk(false)
     }
+    /// The bar was handed back (LyricsBar started, the regular Touch Bar chosen) or the display went to sleep:
+    /// nothing can be seen of the line, so typing ends (cancelled); a question still waiting stays for later.
+    func barGone() { if phase == .typing { finish(nil, reason: "ended") } }
     /// A question that was waiting is back on the bar after the screen was unlocked.
     func screenUnlocked() { if phase == .onBar { show() } }
 

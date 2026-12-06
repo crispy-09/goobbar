@@ -542,6 +542,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
     }
 
     func handBack() {
+        Ask.shared.barGone()                  // a reply being typed can't be seen any more: it ends
         guard presented else { return }
         if let w = previewWindow { w.orderOut(nil); presented = false; sendVisible(false); return }
         TouchBarSystem.minimize(bar)
@@ -552,7 +553,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
 
     /// The display is asleep (screensDidSleep until screensDidWake).
     var screensAsleep = false
-    func screensSlept() { screensAsleep = true; sendVisible(false) }
+    func screensSlept() { screensAsleep = true; Ask.shared.barGone(); sendVisible(false) }
     func screensWoke(_ why: String) {
         screensAsleep = false
         if (presented || previewWindow != nil) && !Self.isScreenLocked { present() }

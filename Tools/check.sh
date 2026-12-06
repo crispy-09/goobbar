@@ -159,6 +159,19 @@ hook screens lock > /dev/null; sleep 0.4
 expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'asking=false askOnBar=false typing=false key=false'" "locking the screen ends typing (cancelled)"
 hook screens unlock > /dev/null; sleep 0.4
 kill $RP 2>/dev/null
+# the display going to sleep, or the bar handed back (LyricsBar starting, Regular Touch Bar), ends typing too
+replybanner "$B/GoobProbeFirstParty"
+hook finger 900 > /dev/null; sleep 0.8; hook type "not sent" > /dev/null
+hook screens sleep > /dev/null; sleep 0.4
+expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'asking=false askOnBar=false typing=false key=false'" "the display going to sleep ends typing (cancelled)"
+hook screens wake > /dev/null; sleep 0.4
+kill $RP 2>/dev/null
+replybanner "$B/GoobProbeFirstParty"
+hook finger 900 > /dev/null; sleep 0.8; hook type "not sent" > /dev/null
+hook bar hide > /dev/null; sleep 0.4
+expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'asking=false askOnBar=false typing=false key=false'" "the bar handed back ends typing (cancelled)"
+hook bar show > /dev/null; sleep 0.4
+kill $RP 2>/dev/null
 hook grant dev.goob.probe ask off > /dev/null
 
 print "== 5: settings window"

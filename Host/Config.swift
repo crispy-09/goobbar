@@ -2,6 +2,21 @@
 // window exists, the menu bar menu changes the switches that need changing now; the rest are edited here.
 import Foundation
 
+/// A plugin setting's value: a switch or a choice.
+enum SettingValue: Codable, Equatable {
+    case bool(Bool), string(String)
+    var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
+    var string: String? { if case .string(let s) = self { return s }; return nil }
+    init(from d: Decoder) throws {
+        let c = try d.singleValueContainer()
+        if let b = try? c.decode(Bool.self) { self = .bool(b) } else { self = .string(try c.decode(String.self)) }
+    }
+    func encode(to e: Encoder) throws {
+        var c = e.singleValueContainer()
+        switch self { case .bool(let b): try c.encode(b); case .string(let s): try c.encode(s) }
+    }
+}
+
 struct Config: Codable {
     /// Plugins the user has switched off (by id). Every plugin found is on unless listed here.
     var pluginsOff: [String] = []
@@ -24,6 +39,8 @@ struct Config: Codable {
     /// The bar is handed back to the regular Touch Bar.
     var barHidden = false
     var showMenuBarIcon = true
+    /// Plugins' own settings (what each declared with `settings`), only the values the user changed, by plugin id.
+    var pluginSettings: [String: [String: SettingValue]] = [:]
 
     /// Whether the user has a media source switched on.
     func sourceOn(_ id: String) -> Bool { sourceChoices[id] ?? GoobRuntime.fits(id, sourceApps) }
@@ -43,6 +60,7 @@ struct Config: Codable {
         background = (try? c.decode(String.self, forKey: .background)) ?? def.background
         barHidden = (try? c.decode(Bool.self, forKey: .barHidden)) ?? def.barHidden
         showMenuBarIcon = (try? c.decode(Bool.self, forKey: .showMenuBarIcon)) ?? def.showMenuBarIcon
+        pluginSettings = (try? c.decode([String: [String: SettingValue]].self, forKey: .pluginSettings)) ?? def.pluginSettings
     }
 }
 

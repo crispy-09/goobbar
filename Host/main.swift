@@ -247,6 +247,10 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         updateStatusItem()
         MediaBridge.shared.start()
         Launcher.shared.startAll()
+        ThemeWatcher.shared.changed = { t in
+            for s in PluginHost.shared.sessions where s.greeted { s.conn.send(t.json) }
+        }
+        ThemeWatcher.shared.start()
 
         NotificationCenter.default.addObserver(forName: ConfigStore.changed, object: nil, queue: .main) { [weak self] _ in
             self?.wallpaperKey = ""; self?.refreshBackground(); self?.updateStatusItem()
@@ -424,6 +428,10 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
             }
         }
         m.addItem(withTitle: "Plugins", action: nil, keyEquivalent: "").submenu = plugins
+        // each running plugin's own settings, under its name (the media plugin's: "Now Playing")
+        for sess in connected where !sess.settings.isEmpty {
+            m.addItem(withTitle: sess.name, action: nil, keyEquivalent: "").submenu = settingsMenu(sess)
+        }
 
         let sources = NSMenu()
         let found = MediaBridge.shared.found
@@ -478,6 +486,46 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         return sub
     }
 
+    /// A plugin's declared settings: switches as ticked items, choices as submenus, in the order declared, with a
+    /// heading wherever the plugin starts a new section.
+    func settingsMenu(_ sess: PluginSession) -> NSMenu {
+        let sub = NSMenu()
+        let values = sess.settingValues
+        var section: String?
+        for st in sess.settings {
+            guard let key = st.str("key"), let title = st.str("title") else { continue }
+            if let sec = st.str("section"), sec != section {
+                if sub.numberOfItems > 0 { sub.addItem(.separator()) }
+                sub.addItem(withTitle: sec, action: nil, keyEquivalent: "").isEnabled = false
+                section = sec
+            }
+            if st.str("kind") == "switch" {
+                let i = sub.addItem(withTitle: title, action: #selector(toggleSetting(_:)), keyEquivalent: "")
+                i.target = self; i.representedObject = [sess.pluginId, key]
+                i.state = (values[key] as? Bool ?? false) ? .on : .off
+            } else {
+                let choices = NSMenu()
+                for op in st.objs("options") {
+                    guard let v = op.str("value"), let t = op.str("title") else { continue }
+                    let i = choices.addItem(withTitle: t, action: #selector(chooseSetting(_:)), keyEquivalent: "")
+                    i.target = self; i.representedObject = [sess.pluginId, key, v]
+                    i.state = (values[key] as? String) == v ? .on : .off
+                }
+                let current = st.objs("options").first { $0.str("value") == values[key] as? String }?.str("title") ?? ""
+                sub.addItem(withTitle: "\(title): \(current)", action: nil, keyEquivalent: "").submenu = choices
+            }
+        }
+        return sub
+    }
+    @objc func toggleSetting(_ i: NSMenuItem) {
+        guard let p = i.representedObject as? [String], p.count == 2 else { return }
+        setPluginSetting(p[0], p[1], .bool(i.state != .on))
+    }
+    @objc func chooseSetting(_ i: NSMenuItem) {
+        guard let p = i.representedObject as? [String], p.count == 3 else { return }
+        setPluginSetting(p[0], p[1], .string(p[2]))
+    }
+
     @objc func togglePlugin(_ i: NSMenuItem) {
         guard let id = i.representedObject as? String else { return }
         if cfg.pluginsOff.contains(id) {
@@ -506,6 +554,14 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         guard let k = i.representedObject as? String else { return }
         ConfigStore.shared.c.background = k
     }
+}
+
+/// Stores a plugin setting the user changed and tells the plugin (also used by the debug hook `set`).
+func setPluginSetting(_ id: String, _ key: String, _ value: SettingValue) {
+    var all = cfg.pluginSettings[id] ?? [:]
+    all[key] = value
+    ConfigStore.shared.c.pluginSettings[id] = all
+    for s in PluginHost.shared.sessions where s.greeted && s.pluginId == id { s.sendSettings() }
 }
 
 let app = NSApplication.shared

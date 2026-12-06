@@ -83,19 +83,21 @@ final class LineConnection {
 
     var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return closed }
 
-    func send(_ obj: JSON) {
+    /// Sends `obj`. With `passing`, that file descriptor is attached to the line's first byte (`SCM_RIGHTS`, the
+    /// fast path's shared memory) and closed here once sent; the receiver must read with `receivesFds` set.
+    func send(_ obj: JSON, passing fd: Int32? = nil) {
         guard JSONSerialization.isValidJSONObject(obj),
-              var line = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return }
+              var line = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { if let fd { close(fd) }; return }
         line.append(0x0A)
         lock.lock()
-        if closed || closing { lock.unlock(); return }
+        if closed || closing { lock.unlock(); if let fd { close(fd) }; return }
         queued += 1
         let over = queued > maxQueued
         lock.unlock()
-        if over { lock.lock(); overflowedFlag = true; lock.unlock(); hangUp(now: true); return }   // it isn't reading: don't wait
+        if over { if let fd { close(fd) }; lock.lock(); overflowedFlag = true; lock.unlock(); hangUp(now: true); return }   // it isn't reading: don't wait
         out.async { [self] in
             defer { lock.lock(); queued -= 1; lock.unlock() }
-            write(line)
+            write(line, passing: fd)
         }
     }
 
@@ -119,14 +121,82 @@ final class LineConnection {
     }
 
     /// On `out` only.
-    private func write(_ line: Data) {
+    private func write(_ line: Data, passing pass: Int32? = nil) {
         var sent = 0
+        var pass = pass
+        defer { if let p = pass { close(p) } }
         while sent < line.count {
             if isClosed { return }
-            let n = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + sent, line.count - sent) }
+            let n: Int
+            if let p = pass {
+                n = line.withUnsafeBytes { Self.sendWithFd(fd, $0.baseAddress! + sent, line.count - sent, p) }
+                if n > 0 { close(p); pass = nil }
+            } else {
+                n = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + sent, line.count - sent) }
+            }
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { hangUp(); return }
             sent += n
+        }
+    }
+
+    /// `sendmsg` with one descriptor in an `SCM_RIGHTS` control message (cmsghdr is 12 bytes on Darwin, the
+    /// descriptor follows it at 4-byte alignment).
+    static func sendWithFd(_ sock: Int32, _ bytes: UnsafeRawPointer, _ count: Int, _ pass: Int32) -> Int {
+        var iov = iovec(iov_base: UnsafeMutableRawPointer(mutating: bytes), iov_len: count)
+        let hdr = MemoryLayout<cmsghdr>.size
+        var control = [UInt8](repeating: 0, count: hdr + MemoryLayout<Int32>.size)
+        control.withUnsafeMutableBytes { c in
+            c.storeBytes(of: cmsghdr(cmsg_len: socklen_t(hdr + 4), cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS), as: cmsghdr.self)
+            c.storeBytes(of: pass, toByteOffset: hdr, as: Int32.self)
+        }
+        return withUnsafeMutablePointer(to: &iov) { iovp in
+            control.withUnsafeMutableBytes { c in
+                var msg = msghdr(msg_name: nil, msg_namelen: 0, msg_iov: iovp, msg_iovlen: 1,
+                                 msg_control: c.baseAddress, msg_controllen: socklen_t(c.count), msg_flags: 0)
+                return sendmsg(sock, &msg, 0)
+            }
+        }
+    }
+
+    /// Set before `start`: read with `recvmsg` and keep descriptors passed with `SCM_RIGHTS` for `takeFd()`, in the
+    /// order they came (they arrive with the bytes of the line they belong to, so before that line is delivered).
+    var receivesFds = false
+    private var fdQueue: [Int32] = []
+    func takeFd() -> Int32? { lock.lock(); defer { lock.unlock() }; return fdQueue.isEmpty ? nil : fdQueue.removeFirst() }
+
+    private func readSome(_ buf: inout [UInt8]) -> Int {
+        guard receivesFds else { return read(fd, &buf, buf.count) }
+        let hdr = MemoryLayout<cmsghdr>.size
+        var control = [UInt8](repeating: 0, count: 256)
+        return buf.withUnsafeMutableBytes { b -> Int in
+            var iov = iovec(iov_base: b.baseAddress, iov_len: b.count)
+            return withUnsafeMutablePointer(to: &iov) { iovp in
+                control.withUnsafeMutableBytes { c -> Int in
+                    var msg = msghdr(msg_name: nil, msg_namelen: 0, msg_iov: iovp, msg_iovlen: 1,
+                                     msg_control: c.baseAddress, msg_controllen: socklen_t(c.count), msg_flags: 0)
+                    let n = recvmsg(fd, &msg, 0)
+                    guard n > 0 else { return n }
+                    // walk the control messages; keep every passed descriptor
+                    var off = 0
+                    let total = Int(msg.msg_controllen)
+                    while off + hdr <= total {
+                        let h = c.load(fromByteOffset: off, as: cmsghdr.self)
+                        let len = Int(h.cmsg_len)
+                        guard len >= hdr, off + len <= total else { break }
+                        if h.cmsg_level == SOL_SOCKET && h.cmsg_type == SCM_RIGHTS {
+                            var p = off + hdr
+                            while p + 4 <= off + len {
+                                let got = c.load(fromByteOffset: p, as: Int32.self)
+                                lock.lock(); fdQueue.append(got); lock.unlock()
+                                p += 4
+                            }
+                        }
+                        off += (len + 3) & ~3
+                    }
+                    return n
+                }
+            }
         }
     }
 
@@ -248,7 +318,7 @@ final class LineConnection {
                 queue.async { message(t) }
             }
             reading: while true {
-                let n = read(fd, &buf, buf.count)
+                let n = readSome(&buf)
                 if n < 0 && errno == EINTR { continue }
                 if n <= 0 { break }
                 pending.append(buf, count: n)
@@ -318,7 +388,8 @@ final class LineConnection {
                 if cut > base { pending.removeSubrange(base..<cut); scanned = max(0, scanned - (cut - base)) }
                 if pending.count > LineConnection.maxLine { break }          // no newline within 1 MiB
             }
-            lock.lock(); closed = true; lock.unlock()
+            lock.lock(); closed = true; let left = fdQueue; fdQueue = []; lock.unlock()
+            left.forEach { close($0) }                                         // passed but never taken
             out.async { close(self.fd) }                                     // after anything already being written
             queue.async(execute: ended)
         }

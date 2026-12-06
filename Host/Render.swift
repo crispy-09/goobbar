@@ -210,6 +210,11 @@ final class TextItem: ItemView {
             case "fade":
                 let t = CATransition(); t.type = .fade; t.duration = 0.25
                 label.layer?.add(t, forKey: "text")
+            case "slideLeft", "slideRight":
+                // the new text comes in from the side (a swipe to the next or previous song)
+                let t = CATransition(); t.type = .push; t.subtype = spec.str("transition") == "slideLeft" ? .fromRight : .fromLeft
+                t.duration = 0.4; t.timingFunction = .init(name: .easeInEaseOut)
+                label.layer?.add(t, forKey: "text")
             default: break
             }
         }
@@ -218,8 +223,8 @@ final class TextItem: ItemView {
         if changed || old.isEmpty { place() }       // the label is as wide as its text
     }
 
-    private func font(_ weight: String?) -> NSFont {
-        let size = CGFloat(max(11, min(18, spec.num("size") ?? 15)))
+    private func font(_ weight: String?, size runSize: Double? = nil) -> NSFont {
+        let size = CGFloat(max(9, min(18, runSize ?? spec.num("size") ?? 15)))
         let w: NSFont.Weight = ["regular": .regular, "medium": .medium, "semibold": .semibold, "bold": .bold][weight ?? spec.str("weight") ?? "semibold"] ?? .semibold
         return .systemFont(ofSize: size, weight: w)
     }
@@ -238,7 +243,8 @@ final class TextItem: ItemView {
                 timedIndex += 1
             }
             a.append(NSAttributedString(string: r.str("text") ?? "", attributes: [
-                .font: font(r.str("weight")), .foregroundColor: NSColor.white.withAlphaComponent(alpha), .paragraphStyle: p]))
+                .font: font(r.str("weight"), size: r.num("size")), .foregroundColor: NSColor.white.withAlphaComponent(alpha), .paragraphStyle: p,
+                .baselineOffset: r.num("size").map { max(0, (15 - $0) / 3) } ?? 0, .kern: r.num("size").map { $0 < 13 ? 1.2 : 0 } ?? 0]))
         }
         return a
     }
@@ -364,12 +370,15 @@ final class ImageItem: ItemView {
 final class ButtonItem: ItemView {
     let image = NSImageView()
     let title = NSTextField(labelWithString: "")
+    let subtitle = NSTextField(labelWithString: "")
     var enabled: Bool { spec.bool("enabled") ?? true }
     override init(id: String, kind: String) {
         super.init(id: id, kind: kind)
         image.imageScaling = .scaleNone
         title.alignment = .center
-        addSubview(image); addSubview(title)
+        subtitle.alignment = .center
+        for t in [title, subtitle] { t.lineBreakMode = .byTruncatingTail; t.cell?.truncatesLastVisibleLine = true }
+        addSubview(image); addSubview(title); addSubview(subtitle)
         layer?.cornerRadius = 7
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -377,33 +386,55 @@ final class ButtonItem: ItemView {
     override func apply(_ spec: JSON, old: JSON) {
         super.apply(spec, old: old)
         let color = NSColor.white.withAlphaComponent(enabled ? 1 : 0.35)
+        let centred = NSMutableParagraphStyle(); centred.alignment = .center; centred.lineBreakMode = .byTruncatingTail
         if let s = spec.str("symbol") {
             image.image = bakedSymbol(s, CGFloat(spec.num("size", in: 6...Limits.symbolSize) ?? 15), color)
             title.isHidden = true; image.isHidden = false
+            subtitle.isHidden = true
+        } else if let sub = spec.str("subtitle") {
+            // two lines, as LyricsBar's Up Next pills: the title over a smaller, dimmer line
+            title.attributedStringValue = NSAttributedString(string: spec.str("title") ?? "", attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold), .foregroundColor: color, .paragraphStyle: centred])
+            subtitle.attributedStringValue = NSAttributedString(string: sub, attributes: [
+                .font: NSFont.systemFont(ofSize: 9, weight: .medium), .foregroundColor: color.withAlphaComponent(enabled ? 0.6 : 0.3), .paragraphStyle: centred])
+            title.isHidden = false; subtitle.isHidden = false; image.isHidden = true
         } else {
             title.attributedStringValue = NSAttributedString(string: spec.str("title") ?? "", attributes: [
-                .font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: color])
-            title.isHidden = false; image.isHidden = true
+                .font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: color, .paragraphStyle: centred])
+            title.isHidden = false; subtitle.isHidden = true; image.isHidden = true
         }
-        layer?.backgroundColor = spec.str("style") == "pill" ? NSColor.white.withAlphaComponent(0.14).cgColor : NSColor.clear.cgColor
+        layer?.backgroundColor = rest
         place()
+    }
+    /// The resting background: a pill is frosted, a selected one brighter.
+    var rest: CGColor {
+        if spec.bool("selected") == true { return NSColor.white.withAlphaComponent(0.3).cgColor }
+        return spec.str("style") == "pill" ? NSColor.white.withAlphaComponent(0.14).cgColor : NSColor.clear.cgColor
     }
     override func fitWidth() -> CGFloat {
         if spec.str("symbol") != nil { return 44 }
-        return ceil(title.attributedStringValue.size().width) + 24
+        let w = max(title.attributedStringValue.size().width, subtitle.isHidden ? 0 : subtitle.attributedStringValue.size().width)
+        return ceil(w) + (subtitle.isHidden ? 24 : 20)
     }
     override func place() {
         image.frame = bounds
         let h = ceil(title.intrinsicContentSize.height)
-        title.frame = NSRect(x: 0, y: ((bounds.height - h) / 2).rounded(), width: bounds.width, height: h)
+        if subtitle.isHidden {
+            title.frame = NSRect(x: 0, y: ((bounds.height - h) / 2).rounded(), width: bounds.width, height: h)
+        } else {
+            let sh = ceil(subtitle.intrinsicContentSize.height)
+            let top = ((bounds.height + h + sh - 4) / 2).rounded()
+            title.frame = NSRect(x: 6, y: top - h, width: max(0, bounds.width - 12), height: h)
+            subtitle.frame = NSRect(x: 6, y: top - h - sh + 4, width: max(0, bounds.width - 12), height: sh)
+        }
     }
     override func touchDown() {
         guard enabled else { return }
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.3).cgColor
     }
     override func touchUp(inside: Bool) {
-        let rest = spec.str("style") == "pill" ? NSColor.white.withAlphaComponent(0.14).cgColor : NSColor.clear.cgColor
-        NSAnimationContext.runAnimationGroup { _ in layer?.backgroundColor = rest }
+        let r = rest
+        NSAnimationContext.runAnimationGroup { _ in layer?.backgroundColor = r }
     }
     override func tapped() {
         guard enabled else { return }
@@ -520,6 +551,25 @@ final class ProgressItem: ItemView {
     }
 }
 
+/// The fast path's picture: frames the plugin draws into shared memory, shown as the layer's contents. With
+/// `place: "behind"` it spans the whole region beneath the row (a visualiser behind the lyric).
+final class SurfaceItem: ItemView {
+    var behind: Bool { spec.str("place") == "behind" }
+    override init(id: String, kind: String) {
+        super.init(id: id, kind: kind)
+        layer?.contentsGravity = .resize
+        layer?.magnificationFilter = .linear
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func hitTest(_ p: NSPoint) -> NSView? { behind || gestures.isEmpty ? nil : super.hitTest(p) }
+    func show(_ img: CGImage) {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        layer?.contents = img
+        CATransaction.commit()
+    }
+    override func fitWidth() -> CGFloat { CGFloat(spec.num("pixelWidth", in: 0...4000) ?? 0) / 2 }
+}
+
 final class GroupItem: ItemView {
     var children: ItemList!
     override init(id: String, kind: String) {
@@ -557,6 +607,10 @@ final class ItemList {
     let images: (String) -> NSImage?
     /// The `line` progress items, laid out along the bottom edge instead of in the row.
     var lines: [ProgressItem] { views.compactMap { $0 as? ProgressItem }.filter(\.isLine) }
+    /// Surfaces placed behind the row: they span the whole row's rectangle, beneath everything else.
+    var behind: [SurfaceItem] { views.compactMap { $0 as? SurfaceItem }.filter(\.behind) }
+    /// Laid out outside the row.
+    private func outOfRow(_ v: ItemView) -> Bool { ((v as? ProgressItem)?.isLine ?? false) || ((v as? SurfaceItem)?.behind ?? false) }
 
     init(container: NSView, emit: @escaping (JSON) -> Void, images: @escaping (String) -> NSImage?) {
         self.container = container; self.emit = emit; self.images = images
@@ -571,6 +625,7 @@ final class ItemList {
         case "time": return TimeItem(id: id, kind: kind)
         case "progress": return ProgressItem(id: id, kind: kind)
         case "group": return GroupItem(id: id, kind: kind)
+        case "surface": return SurfaceItem(id: id, kind: kind)
         default: return SpacerItem(id: id, kind: kind)        // spacer, and kinds this host doesn't know
         }
     }
@@ -595,7 +650,8 @@ final class ItemList {
                 v.emit = emit
                 if let img = v as? ImageItem { img.lookup = images }
                 if let g = v as? GroupItem { g.children = ItemList(container: g, emit: emit, images: images) }
-                container.addSubview(v)
+                if kind == "surface", s.str("place") == "behind" { container.addSubview(v, positioned: .below, relativeTo: nil) }
+                else { container.addSubview(v) }
             }
             specs[id] = s
             v.isHidden = s.bool("hidden") ?? false
@@ -612,8 +668,7 @@ final class ItemList {
 
     func fitWidth(gapDefault: CGFloat) -> CGFloat {
         var w: CGFloat = 0, first = true
-        let ls = lines
-        for v in views where !v.isHidden && !ls.contains(where: { $0 === v }) {
+        for v in views where !v.isHidden && !outOfRow(v) {
             w += gap(v.spec, first: first, gapDefault)
             if let n = fixed(v.spec) { w += n } else if v.spec.str("width") != "flex" { w += v.fitWidth() }
             first = false
@@ -624,8 +679,7 @@ final class ItemList {
     /// Frames for the row, left to right: fixed widths, then fitting ones, then flexible ones share the rest.
     func layoutRow(in r: NSRect, gapDefault: CGFloat) {
         let r = r.isNull || !r.width.isFinite || r.width < 0 ? NSRect(x: 0, y: 0, width: 0, height: r.isNull ? 0 : max(0, r.height)) : r
-        let ls = lines
-        let row = views.filter { v in !v.isHidden && !ls.contains(where: { $0 === v }) }
+        let row = views.filter { v in !v.isHidden && !outOfRow(v) }
         var widths: [CGFloat] = []
         var used: CGFloat = 0, flex = 0
         for (i, v) in row.enumerated() {
@@ -647,6 +701,7 @@ final class ItemList {
             let f = NSRect(x: r.minX, y: 0, width: r.width, height: 2)
             if l.frame != f { l.frame = f }
         }
+        for b in behind where !b.isHidden { if b.frame != r { b.frame = r } }
     }
 }
 

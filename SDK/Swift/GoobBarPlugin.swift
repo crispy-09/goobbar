@@ -36,6 +36,14 @@ final class GoobBarPlugin {
     var onRefused: ((_ code: String, _ message: String) -> Void)?
     /// The user changed what this plugin may do while it is connected.
     var onGrants: ((Set<String>) -> Void)?
+    /// The values of the settings the plugin declared (`settings`), at once and on every change the user makes.
+    var onSettings: ((JSON) -> Void)?
+    /// The suite theme: `accent` (`#rrggbb`, the colour for marks on the dark bar), `seed`, `source`.
+    var onTheme: ((JSON) -> Void)?
+    /// Settings to declare once welcomed (see `settings` in docs/plugin-protocol.md).
+    var settings: [JSON] = []
+    /// The host gave a fast-path buffer back.
+    var onReleased: ((_ item: String, _ buffer: Int) -> Void)?
 
     private(set) var connected = false
     private(set) var grants: Set<String> = []
@@ -76,7 +84,7 @@ final class GoobBarPlugin {
             var c: LineConnection?
             if let fd = UnixSocket.connect(Self.socketPath) {
                 // the listener must be GoobBar itself, not something that put a socket in its place
-                if let req = Self.hostRequirement, Trust.peer(of: fd, satisfies: req) { c = LineConnection(fd: fd) }
+                if let req = Self.hostRequirement, Trust.peer(of: fd, satisfies: req) { c = LineConnection(fd: fd); c?.receivesFds = true }
                 else {
                     close(fd)
                     FileHandle.standardError.write("GoobBarPlugin: the listener isn't GoobBar signed by the pinned team\n".data(using: .utf8)!)
@@ -102,6 +110,7 @@ final class GoobBarPlugin {
                     self.grants = Set((r.list("grants") as? [String]) ?? [])
                     self.onWelcome?(self.grants)
                     self.request(["type": "declare", "region": self.region])
+                    if !self.settings.isEmpty { self.request(["type": "settings", "items": self.settings]) }
                     if !self.topics.isEmpty { self.request(["type": "subscribe", "topics": self.topics]) }
                 }
             }
@@ -140,6 +149,9 @@ final class GoobBarPlugin {
         case "visible": onVisible?(m.bool("visible") ?? true)
         case "grants": grants = Set((m.list("grants") as? [String]) ?? []); onGrants?(grants)
         case "publishers": onPublishers?(m.str("topic") ?? "", m.objs("publishers"))
+        case "settings": onSettings?(m.obj("values") ?? [:])
+        case "theme": onTheme?(m)
+        case "released": onReleased?(m.str("item") ?? "", (m["buffer"] as? NSNumber)?.intValue ?? -1)
         case "topic": if let msg = m.obj("msg") { onTopic?(m.str("topic") ?? "", m.str("from") ?? "", msg) }
         default: break
         }
@@ -159,6 +171,40 @@ final class GoobBarPlugin {
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             if let cb = self?.waiting.removeValue(forKey: id) { cb(["type": "error", "code": "busy", "message": "No reply"]) }
         }
+    }
+
+    /// The fast path: shared buffers for a `surface` item, mapped into this process. `done` gets nil when the host
+    /// refused (no `surface` grant, too big) or passed no memory.
+    final class Surface {
+        let item: String, width: Int, height: Int, stride: Int, buffers: Int
+        let base: UnsafeMutableRawPointer, bytes: Int
+        /// Buffers this plugin may draw into now (the rest are the host's until `released`).
+        var free: Set<Int>
+        init(item: String, width: Int, height: Int, stride: Int, buffers: Int, base: UnsafeMutableRawPointer, bytes: Int) {
+            self.item = item; self.width = width; self.height = height; self.stride = stride; self.buffers = buffers
+            self.base = base; self.bytes = bytes; free = Set(0..<buffers)
+        }
+        deinit { munmap(base, bytes) }
+        func buffer(_ i: Int) -> UnsafeMutableRawPointer { base + i * stride * height }
+    }
+    func createSurface(_ item: String, pixelWidth: Int, pixelHeight: Int, buffers: Int = 2, _ done: @escaping (Surface?) -> Void) {
+        guard let conn else { done(nil); return }
+        request(["type": "createSurface", "item": item, "pixelWidth": pixelWidth, "pixelHeight": pixelHeight, "buffers": buffers]) { r in
+            guard r.str("type") == "surface", let fd = conn.takeFd() else { done(nil); return }
+            defer { close(fd) }
+            let w = (r["pixelWidth"] as? NSNumber)?.intValue ?? pixelWidth, h = (r["pixelHeight"] as? NSNumber)?.intValue ?? pixelHeight
+            let stride = (r["stride"] as? NSNumber)?.intValue ?? w * 4, n = (r["buffers"] as? NSNumber)?.intValue ?? buffers
+            let bytes = stride * h * n
+            var st = stat()
+            guard fstat(fd, &st) == 0, Int(st.st_size) >= bytes,
+                  let p = mmap(nil, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), p != MAP_FAILED else { done(nil); return }
+            done(Surface(item: item, width: w, height: h, stride: stride, buffers: n, base: p, bytes: bytes))
+        }
+    }
+    /// Hands a drawn buffer to the host; it is the host's until `onReleased`.
+    func frame(_ s: Surface, buffer: Int) {
+        s.free.remove(buffer)
+        send(["type": "frame", "item": s.item, "buffer": buffer])
     }
 
     func render(_ items: [JSON]) { send(["type": "render", "items": items]) }

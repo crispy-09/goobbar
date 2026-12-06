@@ -15,6 +15,8 @@
 //   grant <id> <grant> on|off    what a grant's switch in the menu does
 //   startagain <id>              the menu's "Start Again"
 //   clockjump                    what a wake or a clock jump does: getState to every source
+//   set <plugin> <key> <value>   what a plugin setting's item in the menu does (true/false for a switch)
+//   theme                        the suite theme as read, to debug.out
 //
 // <plugin> is a plugin id, or `media` for dev.goob.bar.media.
 import AppKit
@@ -87,6 +89,11 @@ enum DebugHooks {
             guard w.count >= 4 else { write("grant <id> <grant> on|off"); return }
             PluginHost.shared.setGrant(w[1], w[2], w[3] == "on"); write("ok")
         case "clockjump": MediaBridge.shared.refreshStates("debug hook"); write("ok")
+        case "set":
+            guard w.count >= 4 else { write("set <plugin> <key> <value>"); return }
+            let id = w[1] == "media" ? "dev.goob.bar.media" : w[1]
+            setPluginSetting(id, w[2], w[3] == "true" ? .bool(true) : w[3] == "false" ? .bool(false) : .string(w[3])); write("ok")
+        case "theme": ThemeWatcher.shared.check(); write("\(ThemeWatcher.shared.current.json)")
         case "dump": write(dump())
         default: write("unknown command")
         }
@@ -95,6 +102,7 @@ enum DebugHooks {
     static func dump() -> String {
         var s = "presented content=\(bar?.content.frame ?? .zero) window=\(bar?.window?.frame ?? .zero)\n"
         for sess in PluginHost.shared.sessions {
+            s += "settings \(sess.settingValues) surfaces=\(sess.surfaces.keys.sorted()) frames=\(sess.framesShown)\n"
             s += "\(sess.pluginId) \(sess.greeted ? "greeted" : "-") grants=\(sess.grants.sorted()) dropped=\(sess.dropped) region=\(sess.region.map { "\($0)" } ?? "none") frame=\(sess.view.frame) hidden=\(sess.view.isHidden) topics=\(sess.topics.sorted())\n"
             func items(_ l: ItemList, _ indent: String) {
                 for v in l.views {

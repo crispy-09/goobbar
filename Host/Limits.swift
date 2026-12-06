@@ -33,6 +33,10 @@ enum Limits {
     static let imageDecodesWaiting = 4
     /// Biggest symbol or button glyph, in points.
     static let symbolSize = 24.0
+    /// Fast path: pixels a side (the whole bar at 2 px a point, and twice its height), surfaces per plugin.
+    static let surfaceWidth = 2000, surfaceHeight = 120, surfacesPerPlugin = 4
+    /// Settings a plugin may declare.
+    static let settings = 32
 }
 
 /// Cleans one plugin's description (`render` items, or the region after an `update` was merged into it).
@@ -87,6 +91,7 @@ struct DescriptionCleaner {
                     if let w = run.str("weight") { x["weight"] = capped(w, 16) }
                     if let a = run.num("alpha", in: 0...1) { x["alpha"] = a }
                     if let tt = run.num("t", in: 0...Limits.seconds) { x["t"] = tt }
+                    if let sz = run.num("size", in: 9...18) { x["size"] = sz }
                     runs.append(x)
                 }
                 o["runs"] = runs
@@ -105,6 +110,8 @@ struct DescriptionCleaner {
             if let t = s.str("title") { o["title"] = capped(t, 100) }
             if let v = s.num("size", in: 6...Limits.symbolSize) { o["size"] = v }
             if let e = s.bool("enabled") { o["enabled"] = e }
+            if let t = s.str("subtitle") { o["subtitle"] = capped(t, 100) }
+            if let e = s.bool("selected") { o["selected"] = e }
         case "group":
             // a group on the last level keeps its place but holds nothing
             o["items"] = level < Limits.depth ? list(s.objs("items"), level: level + 1) : [JSON]()
@@ -117,6 +124,7 @@ struct DescriptionCleaner {
         case "surface":
             if let v = s.num("pixelWidth", in: 0...4000) { o["pixelWidth"] = v }
             if let v = s.num("pixelHeight", in: 0...120) { o["pixelHeight"] = v }
+            if let p = s.str("place"), ["row", "behind"].contains(p) { o["place"] = p }
         default: break
         }
         return o
@@ -170,6 +178,7 @@ enum SourceCleaner {
         case "state": m = state(m)
         case "queue": m = queue(m)
         case "lyrics": m = lyrics(m)
+        case "levels": m = levels(m)
         default: break
         }
         return m
@@ -214,6 +223,18 @@ enum SourceCleaner {
         var m = m
         m["items"] = m.objs("items").prefix(200).map(track)
         for k in ["revision", "total", "offset", "current"] { clamp(&m, k, -1...1e9) }
+        return m
+    }
+
+    /// `levels` (proposed, docs/contract-feedback.md): at most 64 bands, each 0–1.
+    static func levels(_ m: JSON) -> JSON {
+        var m = m
+        let bands = (m.list("bands") ?? []).prefix(64).map { v -> Double in
+            guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return 0 }
+            return min(1, max(0, n.doubleValue))
+        }
+        m["bands"] = bands
+        clamp(&m, "at", 0...9e15)
         return m
     }
 

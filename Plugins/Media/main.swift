@@ -1,12 +1,56 @@
 // GoobBar's media plugin: now playing and synced lyrics, for whichever media source is shown. A separate
 // program, started by GoobBar. It reads the `media` topic (the media source contract's messages, carried by
-// the host), decides which source to follow and which line to show, and describes it; the host draws it and
-// runs the clocks (progress line, times, word lighting), so nothing is sent while a line is up.
+// the host), decides which source to follow and what to show, and describes it; the host draws it and runs the
+// clocks (progress line, times, word lighting), so nothing is sent while a line is up. The visualiser is drawn
+// here, into the fast path's shared memory, from the sound levels a source sends (`media.levels`).
+//
+// What it shows, after LyricsBar's bar:
+//   line      the cover, then the lyric line for the audible position (words lit as they are sung), a title card
+//             when a song starts, "NEXT" with the next song near the end, ♪ in instrumental breaks, the title when
+//             there are no lyrics; the progress line along the bottom; the visualiser behind the line or beside
+//             the cover. Swipe the line for the next or previous song.
+//   controls  previous / play / next, times and a seek bar, and buttons for speed, up next and the source.
+//   queue     what plays next, as pills; tap one to play it, swipe them to page.
+//   sources   the connected sources; tap one to show it.
+//   idle      a dim note when a source is there but has nothing loaded; nothing at all without a source.
 import Foundation
+import ImageIO
 
-let plugin = GoobBarPlugin(id: "dev.goob.bar.media", name: "Now Playing", version: "0.1")
+let plugin = GoobBarPlugin(id: "dev.goob.bar.media", name: "Now Playing", version: "0.2")
 plugin.region = ["min": 300, "ideal": 1000, "max": 1000, "priority": 80]
 plugin.topics = ["media"]
+
+// MARK: - Settings (shown under "Now Playing" in GoobBar's menu; the host keeps the values)
+
+func choice(_ key: String, _ title: String, _ def: String, _ options: [(String, String)], section: String) -> JSON {
+    ["key": key, "title": title, "kind": "choice", "default": def, "section": section,
+     "options": options.map { ["value": $0.0, "title": $0.1] }]
+}
+func toggle(_ key: String, _ title: String, _ def: Bool, section: String) -> JSON {
+    ["key": key, "title": title, "kind": "switch", "default": def, "section": section]
+}
+plugin.settings = [
+    toggle("words", "Light Up Each Word", true, section: "Lyrics"),
+    choice("lead", "Show Lines", "0.35", [("0", "On Time"), ("0.2", "0.2 s Early"), ("0.35", "0.35 s Early")], section: "Lyrics"),
+    choice("align", "Line Position", "center", [("center", "Centred"), ("left", "Left")], section: "Lyrics"),
+    toggle("titleCard", "Title When a Song Starts", true, section: "Lyrics"),
+    toggle("upNext", "Next Song Near the End", true, section: "Lyrics"),
+    toggle("progress", "Progress Line", true, section: "Bar"),
+    choice("visualiser", "Visualiser", "behind", [("off", "Off"), ("behind", "Behind the Line"), ("compact", "Beside the Cover")], section: "Bar"),
+    toggle("artColour", "Colour From the Artwork", false, section: "Bar"),
+    choice("paused", "While Paused", "lyrics", [("lyrics", "The Line"), ("title", "Title and Artist"), ("controls", "Controls")], section: "Bar"),
+    choice("tap", "Tap on the Line", "pause", [("pause", "Play or Pause"), ("controls", "Show Controls"), ("none", "Nothing")], section: "Bar"),
+    choice("hold", "Hold on the Line", "controls", [("controls", "Show Controls"), ("pause", "Play or Pause"), ("none", "Nothing")], section: "Bar"),
+    toggle("swipe", "Swipe for Next and Previous", true, section: "Bar"),
+    toggle("queue", "Up Next", true, section: "Controls"),
+    toggle("speed", "Playback Speed", true, section: "Controls"),
+    toggle("chooser", "Choose the Source", true, section: "Controls"),
+]
+var opts: JSON = [:]
+func on(_ k: String) -> Bool { (opts[k] as? Bool) ?? (plugin.settings.first { $0.str("key") == k }?.bool("default") ?? false) }
+func pick(_ k: String) -> String { (opts[k] as? String) ?? (plugin.settings.first { $0.str("key") == k }?.str("default") ?? "") }
+
+// MARK: - Sources
 
 /// What the plugin knows about one source.
 final class Source {
@@ -14,20 +58,23 @@ final class Source {
     var name = "", kind = "", capabilities: Set<String> = [], connected = false
     var state: JSON?
     var lyrics: JSON?
+    var queue: JSON?
     init(id: String) { self.id = id }
 
     var track: JSON? { state?.obj("track") }
     var trackId: String? { track?.str("id") }
     var playing: Bool { state?.str("playback") == "playing" }
     var lastActive: Double { state?.num("lastActive") ?? 0 }
+    var rate: Double { state?.num("rate") ?? 1 }
+    var duration: Double? { track?.num("duration") }
 
     /// The contract's clock, with its clamping rules: a positionAt in the future is taken as now.
     var clock: JSON? {
         guard let s = state, let t = track else { return nil }
-        let rate = playing ? (s.num("rate") ?? 1) : 0
+        let r = playing ? rate : 0
         var at = s.num("positionAt") ?? nowMs()
         if at > nowMs() { at = nowMs() }
-        var c: JSON = ["position": s.num("position") ?? 0, "positionAt": at, "rate": rate]
+        var c: JSON = ["position": s.num("position") ?? 0, "positionAt": at, "rate": r]
         if let d = t.num("duration") { c["duration"] = d }
         return c
     }
@@ -38,117 +85,206 @@ final class Source {
         if let d = c.num("duration") { p = min(p, d) }
         return max(0, p)
     }
-    /// What the listener hears (lyrics follow this).
-    var latencyOffset: Double { -(state?.num("outputLatency") ?? 0) * (playing ? (state?.num("rate") ?? 1) : 0) }
-    var audible: Double { max(0, position + latencyOffset) }
+    /// The offset from the player's position to what the lyrics follow: the sound (outputLatency) plus the user's
+    /// "show lines early".
+    var lyricOffset: Double { -(state?.num("outputLatency") ?? 0) * (playing ? rate : 0) + (Double(pick("lead")) ?? 0) }
+    var lyricPosition: Double { max(0, position + lyricOffset) }
+    func can(_ what: String) -> Bool { state?.obj("can")?.bool(what) ?? false }
+
+    /// The queue item after the one playing, from the pushed window.
+    var nextInQueue: JSON? {
+        guard let q = queue, let cur = q.num("current"), let off = q.num("offset") else { return nil }
+        let items = q.objs("items"), i = Int(cur - off) + 1
+        return items.indices.contains(i) ? items[i] : nil
+    }
 }
 
 var sources: [String: Source] = [:]
 var shownId: String?
-var controls = false
-var controlsUntil = Date.distantPast
-var titleCardUntil = Date.distantPast
-var lastTrackKey = ""
-var lineKey = ""
-/// Covers uploaded to the host, oldest first. The host keeps a plugin's images within a budget (16 MB decoded) and
-/// drops the least recently used, so only the last three are counted on (three of the largest images the host
-/// keeps, 1024 × 1024, fit in the budget); an older one is fetched again (from the host's artwork cache) and
-/// uploaded again.
-var uploadedArt: [String] = []
-let uploadedArtKept = 3
-var artFor: [String: String] = [:]       // source id → image id uploaded for its current track
-var renderedLayout = ""
+/// The user's choice in the source chooser: shown while it is connected, whatever else plays.
+var pinnedId: String?
 
-/// The user's choice would come first (not in settings yet); then the newest `lastActive` that is playing;
-/// then the newest that has a track at all.
+/// The user's choice first; then the newest `lastActive` that is playing; then the newest with a track at all.
 func chooseSource() -> Source? {
+    if let p = pinnedId, let s = sources[p], s.connected { return s }
     let live = sources.values.filter { $0.connected && $0.track != nil }
     if let p = live.filter(\.playing).max(by: { $0.lastActive < $1.lastActive }) { return p }
     return live.max(by: { $0.lastActive < $1.lastActive })
 }
+var connectedSources: [Source] { sources.values.filter(\.connected).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
 
-// MARK: - What to show
+// MARK: - What is on the bar
+
+enum Mode { case line, controls, queue, sources }
+var mode = Mode.line
+var modeUntil = Date.distantPast
+var titleCardUntil = Date.distantPast
+var lastTrackKey = ""
+var lineKey = "", lineTransition = "fade"
+/// After a swipe: the direction the next title comes in from.
+var pendingSlide: (String, Date)?
+var pausedSince: Date?
+/// The controls were opened by "While paused: Controls" (they stay while paused, and close on play).
+var pausedControls = false
+var queuePage = 0
+var regionWidth = 988.0
+var visible = true
+var lastSent: [JSON] = []
+
+/// Covers uploaded to the host, oldest first. The host keeps a plugin's images within a budget (16 MB decoded) and
+/// drops the least recently used, so only the last three are counted on; an older one is fetched again (from the
+/// host's artwork cache) and uploaded again.
+var uploadedArt: [String] = []
+let uploadedArtKept = 3
+var artFor: [String: String] = [:]       // source id → image id uploaded for its current track
+var artColour: [String: String] = [:]    // image id → a colour taken from it
+
+// colours: the suite's accent (from the host), or the cover's when the user asks for it
+var themeAccent = "#58a6ff"
+var accent: String {
+    if on("artColour"), let s = sources[shownId ?? ""], let img = artFor[s.id], let c = artColour[img] { return c }
+    return themeAccent
+}
 
 func titleRuns(_ s: Source, dim: Bool = false) -> [JSON] {
     let title = s.track?.str("title") ?? "", artist = s.track?.str("artist") ?? ""
-    var runs: [JSON] = [["text": title, "weight": "bold", "alpha": dim ? 0.75 : 1]]
-    if !artist.isEmpty { runs.append(["text": "  " + artist, "weight": "regular", "alpha": dim ? 0.55 : 0.72]) }
+    var runs: [JSON] = [["text": title, "weight": "semibold", "alpha": dim ? 0.8 : 1]]
+    if !artist.isEmpty { runs.append(["text": "   " + artist, "weight": "regular", "alpha": 0.6]) }
     return runs
 }
 
-/// The lyric line for the audible position, as (key, runs, timed). Nil when the title should show instead.
+/// Near the end of a song: its title, then NEXT and the next song (LyricsBar's outro card).
+func outroRuns(_ s: Source) -> [JSON]? {
+    guard on("upNext"), s.playing, let d = s.duration, d > 20, let n = s.nextInQueue, let nt = n.str("title") else { return nil }
+    let left = d - s.position
+    guard left <= 8, left > 0.3 else { return nil }
+    var runs = titleRuns(s)
+    runs.append(["text": "        NEXT  ", "weight": "bold", "alpha": 0.45, "size": 10])
+    runs.append(["text": nt, "weight": "semibold", "alpha": 0.85])
+    if let a = n.str("artist"), !a.isEmpty { runs.append(["text": "   " + a, "weight": "regular", "alpha": 0.45]) }
+    return runs
+}
+
+/// The lyric line for the lyric position, as (key, runs, timed). Nil when the title should show instead.
 func currentLine(_ s: Source) -> (String, [JSON], Bool)? {
     guard let ly = s.lyrics, ly.str("trackId") == s.trackId, ly.bool("synced") == true else { return nil }
     let lines = ly.objs("lines")
-    let pos = s.audible
+    let pos = s.lyricPosition
     guard let i = lines.lastIndex(where: { ($0.num("t") ?? .infinity) <= pos }) else { return nil }
     let line = lines[i]
-    // a line is blanked only when the gap from its end to the next line is more than 1.5 s
+    // a line is blanked only when the gap from its end to the next line (or the end of the song) is more than 1.5 s
     if let end = line.num("end") {
-        let next = i + 1 < lines.count ? (lines[i + 1].num("t") ?? .infinity) : (s.track?.num("duration") ?? .infinity)
+        let next = i + 1 < lines.count ? (lines[i + 1].num("t") ?? .infinity) : (s.duration ?? .infinity)
         if next - end > 1.5 && pos >= end { return ("gap:\(i)", [["text": "♪", "alpha": 0.6]], false) }
     }
     let text = line.str("text") ?? ""
     let words = line.objs("words")
-    let timed = !words.isEmpty && words.compactMap { $0.str("text") }.joined() == text && s.state?.bool("positionCoarse") != true
+    let timed = on("words") && !words.isEmpty && words.compactMap { $0.str("text") }.joined() == text && s.state?.bool("positionCoarse") != true
     let runs: [JSON] = timed ? words.map { ["text": $0.str("text") ?? "", "t": $0.num("t") ?? 0] } : [["text": text]]
     return ("line:\(i)", runs, timed)
 }
 
-func lineItem(_ s: Source, runs: [JSON], timed: Bool, transition: String) -> JSON {
-    var item: JSON = ["kind": "text", "id": "line", "width": "flex", "align": "center", "transition": transition,
-                      "runs": runs, "gestures": ["tap", "drag"], "alpha": s.playing ? 1 : 0.8]
-    if timed, var c = s.clock { c["offset"] = s.latencyOffset; item["clock"] = c }
+func artItem(_ s: Source?, dim: Bool) -> JSON {
+    var item: JSON
+    if let s, let img = artFor[s.id] { item = ["kind": "image", "id": "art", "imageId": img, "size": 26, "corner": 5] }
+    else { item = ["kind": "symbol", "id": "art", "name": "music.note", "size": 15, "width": 30] }
+    item["gestures"] = ["tap", "hold"]
+    item["alpha"] = dim ? 0.45 : 1
     return item
 }
 
-func artItem(_ s: Source) -> JSON {
-    if let img = artFor[s.id] { return ["kind": "image", "id": "art", "imageId": img, "size": 26, "corner": 5, "gestures": ["tap"]] }
-    return ["kind": "symbol", "id": "art", "name": "music.note", "size": 16, "gestures": ["tap"]]
+func button(_ id: String, symbol: String, enabled: Bool = true, size: Double = 13) -> JSON {
+    ["kind": "button", "id": id, "symbol": symbol, "enabled": enabled, "size": size]
 }
 
-func can(_ s: Source, _ what: String) -> Bool {
-    s.capabilities.contains(what == "toggle" ? "play" : what) && (s.state?.obj("can")?.bool(what == "toggle" ? (s.playing ? "pause" : "play") : what) ?? false)
+/// The pill on the right of the controls: speed, up next, the source; only what the source and the settings allow.
+func extras(_ s: Source) -> JSON? {
+    var items: [JSON] = []
+    if on("speed"), s.capabilities.contains("rate") {
+        let r = s.rate
+        let t = (r * 100).rounded() == 100 ? "1×" : String(format: "%g×", (r * 100).rounded() / 100)
+        items.append(["kind": "button", "id": "speed", "title": t, "width": 52])
+    }
+    if on("queue"), s.capabilities.contains("queue") {
+        items.append(button("upnext", symbol: "text.line.first.and.arrowtriangle.forward", enabled: s.nextInQueue != nil))
+    }
+    if on("chooser"), connectedSources.count > 1 { items.append(button("sources", symbol: "music.note.list")) }
+    return items.isEmpty ? nil : ["kind": "group", "id": "extras", "style": "pill", "items": items, "gap": 12]
 }
 
-/// Builds the whole region and sends it. Called on every change that matters; text changes are matched by id
-/// on the host, so an unchanged line isn't redrawn.
-func refresh(force: Bool = false) {
-    defer { keepTicking() }
-    guard plugin.connected else { return }
-    let s = sources[shownId ?? ""]
-    guard let s, s.track != nil else {
-        if renderedLayout != "empty" { plugin.render([]); renderedLayout = "empty"; lineKey = "" }
-        return
+/// Everything in the region for the current mode.
+func describe() -> [JSON] {
+    guard let s = sources[shownId ?? ""], s.track != nil else {
+        // a source is there but has nothing loaded: a dim note (tap to play); no source at all: nothing
+        guard let any = connectedSources.first else { return [] }
+        _ = any
+        return [["kind": "symbol", "id": "idle", "name": "music.note", "size": 15, "width": 30, "alpha": 0.4, "gestures": ["tap"]]]
     }
-    if controls && Date() >= controlsUntil { controls = false }
-    let trackKey = "\(s.id)|\(s.trackId ?? "")"
-    if trackKey != lastTrackKey {
-        lastTrackKey = trackKey
-        titleCardUntil = Date().addingTimeInterval(3)
-        fetchArt(s)
-    }
-    var items: [JSON] = [artItem(s)]
-    if controls {
-        guard force || renderedLayout != "controls" else { return }      // the host runs the clocks meanwhile
-        let clock = s.clock ?? ["position": 0, "positionAt": nowMs(), "rate": 0]
-        let playing = s.playing
-        items.append(["kind": "group", "id": "transport", "style": "pill", "items": [
-            ["kind": "button", "id": "prev", "symbol": "backward.fill", "enabled": can(s, "previous")],
-            ["kind": "button", "id": "play", "symbol": playing ? "pause.fill" : "play.fill", "enabled": can(s, "toggle")],
-            ["kind": "button", "id": "next", "symbol": "forward.fill", "enabled": can(s, "next")],
+    let dimArt = !s.playing && Date().timeIntervalSince(pausedSince ?? Date()) > 10
+    var items: [JSON] = [artItem(s, dim: dimArt)]
+    let clock = s.clock ?? ["position": 0, "positionAt": nowMs(), "rate": 0]
+    let viz = pick("visualiser")
+
+    switch mode {
+    case .controls:
+        let seekable = s.capabilities.contains("seek") && s.can("seek") && s.duration != nil
+        items.append(["kind": "group", "id": "transport", "style": "pill", "gap": 10, "items": [
+            button("prev", symbol: "backward.fill", enabled: s.capabilities.contains("previous") && s.can("previous")),
+            button("play", symbol: s.playing ? "pause.fill" : "play.fill", enabled: s.capabilities.contains("play") && (s.can("play") || s.can("pause")), size: 15),
+            button("next", symbol: "forward.fill", enabled: s.capabilities.contains("next") && s.can("next")),
         ]])
-        items.append(["kind": "time", "id": "elapsed", "show": "elapsed", "clock": clock])
-        items.append(["kind": "progress", "id": "scrub", "style": "bar", "width": "flex", "clock": clock,
-                      "seekable": s.capabilities.contains("seek") && (s.state?.obj("can")?.bool("seek") ?? false)])
-        items.append(["kind": "time", "id": "remaining", "show": "remaining", "clock": clock])
-        plugin.render(items)
-        renderedLayout = "controls"; lineKey = ""
-        return
+        if s.duration != nil {
+            items.append(["kind": "time", "id": "elapsed", "show": "elapsed", "clock": clock, "gap": 12])
+            items.append(["kind": "progress", "id": "scrub", "style": "bar", "width": "flex", "clock": clock, "seekable": seekable, "color": accent])
+            items.append(["kind": "time", "id": "remaining", "show": "remaining", "clock": clock])
+        } else {
+            items.append(["kind": "text", "id": "live", "width": "flex", "runs": titleRuns(s, dim: true), "gap": 12])
+        }
+        if let e = extras(s) { items.append(e) }
+        return items
+
+    case .queue:
+        items.append(["kind": "group", "id": "back", "style": "pill", "items": [button("close", symbol: "chevron.left")], "gap": 10])
+        let upcoming = upcomingItems(s)
+        let per = max(1, Int((regionWidth - 30 - 52 - 40) / 158))
+        let pages = max(1, (upcoming.count + per - 1) / per)
+        queuePage = min(queuePage, pages - 1)
+        for (k, e) in upcoming.dropFirst(queuePage * per).prefix(per).enumerated() {
+            items.append(["kind": "button", "id": "q\(e.index)", "title": e.item.str("title") ?? "", "subtitle": e.item.str("artist") ?? "",
+                          "style": "pill", "width": 150, "gap": k == 0 ? 10 : 8, "gestures": ["drag"]])
+        }
+        if upcoming.isEmpty { items.append(["kind": "text", "id": "empty", "text": "Nothing after this song", "align": "left", "width": "flex", "alpha": 0.6, "gap": 12]) }
+        else if pages > 1 {
+            items.append(["kind": "spacer", "id": "fill", "width": "flex"])
+            items.append(["kind": "text", "id": "page", "text": "\(queuePage + 1)/\(pages)", "size": 11, "weight": "medium", "alpha": 0.6])
+        }
+        return items
+
+    case .sources:
+        items.append(["kind": "group", "id": "back", "style": "pill", "items": [button("close", symbol: "chevron.left")], "gap": 10])
+        for (k, o) in connectedSources.enumerated() {
+            let what = o.track == nil ? "Nothing loaded" : o.playing ? "Playing" : "Paused"
+            items.append(["kind": "button", "id": "src\(k)", "title": o.name, "subtitle": what, "style": "pill", "width": 150,
+                          "selected": o.id == s.id, "gap": k == 0 ? 10 : 8])
+        }
+        return items
+
+    case .line:
+        break
     }
-    // the line: a title card for a few seconds after a song change, then lyrics (or the title when there are none)
+
+    // the line
+    if viz == "compact", s.capabilities.contains("levels") {
+        items.append(["kind": "surface", "id": "vizc", "pixelWidth": 60, "pixelHeight": 44, "width": 30, "gap": 6])
+    }
+    let trackKey = "\(s.id)|\(s.trackId ?? "")"
     var key: String, runs: [JSON], timed = false
+    let pausedFor = s.playing ? 0 : Date().timeIntervalSince(pausedSince ?? Date())
     if Date() < titleCardUntil {
+        key = "title:\(trackKey)"; runs = titleRuns(s)
+    } else if let o = outroRuns(s) {
+        key = "outro:\(trackKey)"; runs = o
+    } else if !s.playing && pausedFor >= 2 && pick("paused") == "title" {
         key = "title:\(trackKey)"; runs = titleRuns(s)
     } else if let l = currentLine(s) {
         (key, runs, timed) = l
@@ -156,77 +292,196 @@ func refresh(force: Bool = false) {
     } else {
         key = "title:\(trackKey)"; runs = titleRuns(s, dim: true)
     }
-    key += s.playing ? "" : "|paused"
-    guard force || key != lineKey || renderedLayout != "line" else { return }
-    let transition = key.hasPrefix("line:") && lineKey.hasPrefix("line:") ? "push" : "fade"
-    lineKey = key
-    items.append(lineItem(s, runs: runs, timed: timed, transition: transition))
-    if let c = s.clock, c["duration"] != nil {
-        items.append(["kind": "progress", "id": "pos", "style": "line", "clock": c, "hidden": !s.playing])
+    if key != lineKey {
+        // a new line pushes up; a new song's title slides in from the side after a swipe, else fades
+        if let p = pendingSlide, Date().timeIntervalSince(p.1) < 4, key.hasPrefix("title:") { lineTransition = p.0; pendingSlide = nil }
+        else if key.hasPrefix("line:") && lineKey.hasPrefix("line:") { lineTransition = "push" }
+        else if key.hasPrefix("gap:") || lineKey.hasPrefix("gap:") { lineTransition = "fade" }
+        else if key.hasPrefix("outro:") { lineTransition = "slideLeft" }
+        else { lineTransition = lineKey.hasPrefix("line:") ? "push" : "fade" }
+        lineKey = key
     }
-    plugin.render(items)
-    renderedLayout = "line"
+    var gestures = ["tap", "hold"]
+    if on("swipe") { gestures.append("drag") }
+    var line: JSON = ["kind": "text", "id": "line", "width": "flex", "align": pick("align") == "left" ? "left" : "center",
+                      "transition": lineTransition, "runs": runs, "gestures": gestures, "alpha": s.playing ? 1 : 0.8, "gap": 10]
+    if timed, var c = s.clock { c["offset"] = s.lyricOffset; line["clock"] = c }
+    items.append(line)
+    if on("progress"), s.duration != nil {
+        items.append(["kind": "progress", "id": "pos", "style": "line", "clock": clock, "hidden": !s.playing, "color": accent])
+    }
+    if viz == "behind", s.capabilities.contains("levels") {
+        items.insert(["kind": "surface", "id": "viz", "place": "behind", "pixelWidth": Int(regionWidth * 2), "pixelHeight": 60], at: 0)
+    }
+    return items
 }
 
+func upcomingItems(_ s: Source) -> [(index: Int, item: JSON)] {
+    guard let q = s.queue, let cur = q.num("current"), let off = q.num("offset") else { return [] }
+    return q.objs("items").enumerated().compactMap { i, it in
+        let index = Int(off) + i
+        return Double(index) > cur ? (index, it) : nil
+    }
+}
+
+/// Works out what to show and sends it when it differs from what was sent last. Called on every message and
+/// by the ticker while something can change with time.
+func refresh() {
+    defer { keepTicking() }
+    guard plugin.connected else { return }
+    if mode != .line, Date() >= modeUntil, !(mode == .controls && pausedControls) { mode = .line }
+    let s = sources[shownId ?? ""]
+    if let s, s.track != nil {
+        let trackKey = "\(s.id)|\(s.trackId ?? "")"
+        if trackKey != lastTrackKey {
+            lastTrackKey = trackKey
+            titleCardUntil = on("titleCard") ? Date().addingTimeInterval(3) : .distantPast
+            fetchArt(s)
+        }
+        if s.playing { pausedSince = nil } else if pausedSince == nil { pausedSince = Date() }
+        // "While paused: Controls": the controls open after 2 s of pause and stay while paused
+        if pick("paused") == "controls", !s.playing, Date().timeIntervalSince(pausedSince!) >= 2, mode == .line { mode = .controls; pausedControls = true }
+        if s.playing, pausedControls { pausedControls = false; if mode == .controls { mode = .line } }
+    } else { pausedControls = false; if mode != .line { mode = .line } }
+    let items = describe()
+    if !(items as NSArray).isEqual(to: lastSent) {
+        plugin.render(items)
+        lastSent = items
+    }
+    Visualiser.shared.update()
+}
 func fetchArt(_ s: Source) {
     guard let art = s.track?.obj("artwork"), let artId = art.str("id"), s.capabilities.contains("artwork") else {
         artFor[s.id] = nil; return
     }
     let imageId = "\(s.id)/\(artId)"
     if uploadedArt.contains(imageId) { artFor[s.id] = imageId; return }
-    artFor[s.id] = nil
+    // keep the old cover until the new one is there (LyricsBar does the same), unless it belongs to another source
     plugin.topicRequest("media", to: s.id, ["type": "getArtwork", "artworkId": artId, "maxSize": 60]) { r in
-        guard r.str("type") == "artwork", let data = r.str("data"), let mime = r.str("mime") else { return }
+        guard r.str("type") == "artwork", let data = r.str("data"), let mime = r.str("mime") else {
+            if s.track?.obj("artwork")?.str("id") == artId { artFor[s.id] = nil; refresh() }
+            return
+        }
+        if artColour[imageId] == nil, let d = Data(base64Encoded: data), let c = coverColour(d) { artColour[imageId] = c }
         plugin.putImage(imageId, mime: mime, base64: data) { ok in
             guard ok else { return }
             uploadedArt.removeAll { $0 == imageId }
             uploadedArt.append(imageId)
-            if uploadedArt.count > uploadedArtKept { uploadedArt.removeFirst(uploadedArt.count - uploadedArtKept) }
-            if s.track?.obj("artwork")?.str("id") == artId { artFor[s.id] = imageId; refresh(force: true) }
+            if uploadedArt.count > uploadedArtKept {
+                for old in uploadedArt.prefix(uploadedArt.count - uploadedArtKept) { artColour[old] = nil }
+                uploadedArt.removeFirst(uploadedArt.count - uploadedArtKept)
+            }
+            if s.track?.obj("artwork")?.str("id") == artId { artFor[s.id] = imageId; refresh() }
         }
     }
+    // no cover yet for this song: the note, after a moment (not at once, so a quick change doesn't flash it)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+        if s.track?.obj("artwork")?.str("id") == artId, artFor[s.id] != imageId { artFor[s.id] = nil; refresh() }
+    }
+}
+
+/// A colour from a cover for tinting (LyricsBar's): its average, with the saturation capped so it reads as a tint
+/// and the brightness lifted enough to show on the dark bar.
+func coverColour(_ data: Data) -> String? {
+    guard let src = CGImageSourceCreateWithData(data as CFData, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+    var px = [UInt8](repeating: 0, count: 4)
+    guard let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.interpolationQuality = .medium
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+    let r = Double(px[0]) / 255, g = Double(px[1]) / 255, b = Double(px[2]) / 255
+    let mx = max(r, g, b), mn = min(r, g, b), d = mx - mn
+    var h = 0.0
+    if d > 0 {
+        if mx == r { h = ((g - b) / d).truncatingRemainder(dividingBy: 6) } else if mx == g { h = (b - r) / d + 2 } else { h = (r - g) / d + 4 }
+        h /= 6; if h < 0 { h += 1 }
+    }
+    let sat = min(0.38, (mx > 0 ? d / mx : 0) * 0.85), bri = min(0.88, max(0.68, mx * 1.5))
+    // HSB back to RGB
+    let i = Int(h * 6) % 6, f = h * 6 - Double(Int(h * 6))
+    let p = bri * (1 - sat), q = bri * (1 - f * sat), t = bri * (1 - (1 - f) * sat)
+    let (R, G, B): (Double, Double, Double) = [(bri, t, p), (q, bri, p), (p, bri, t), (p, q, bri), (t, p, bri), (bri, p, q)][i]
+    return String(format: "#%02x%02x%02x", Int(R * 255), Int(G * 255), Int(B * 255))
 }
 
 // MARK: - Commands
 
-func command(_ type: String, _ extra: JSON = [:]) {
-    guard let id = shownId else { return }
+func command(_ type: String, _ extra: JSON = [:], to id: String? = nil) {
+    guard let id = id ?? shownId else { return }
     var m = extra; m["type"] = type
     plugin.topicRequest("media", to: id, m) { r in
-        if r.str("type") == "error", let msg = r.str("message") { plugin.toast(msg) }
+        if r.str("type") == "error", let msg = r.str("message") {
+            if r.str("code") == "stale" { plugin.topicRequest("media", to: id, ["type": "getQueue", "offset": 0, "limit": 200]) { q in
+                if q.str("type") == "queue" { sources[id]?.queue = q; refresh() } } }
+            plugin.toast(msg)
+        }
     }
 }
 
-func showControls(_ on: Bool) {
-    controls = on
-    controlsUntil = Date().addingTimeInterval(6)
-    refresh(force: true)
+func setMode(_ m: Mode, for seconds: Double) {
+    mode = m
+    modeUntil = Date().addingTimeInterval(seconds)
+    if m == .queue { queuePage = 0 }
+    refresh()
+}
+func bump() { if mode == .controls { modeUntil = Date().addingTimeInterval(8) } else if mode != .line { modeUntil = Date().addingTimeInterval(15) } }
+
+func lineAction(_ what: String) {
+    switch what {
+    case "pause": command("togglePlay")
+    case "controls": setMode(mode == .controls ? .line : .controls, for: 8)
+    default: break
+    }
 }
 
 plugin.onGesture = { item, kind, dx in
     switch (item, kind) {
-    case ("art", "tap"), ("line", "tap"): showControls(!controls)
+    case ("art", "tap"): setMode(mode == .line ? .controls : .line, for: 8)
+    case ("art", "hold"): if on("chooser"), connectedSources.count > 1 { setMode(.sources, for: 15) }
+    case ("idle", "tap"): if let s = connectedSources.first(where: { $0.capabilities.contains("play") }) { command("play", to: s.id) }
+    case ("line", "tap"): lineAction(pick("tap"))
+    case ("line", "hold"): lineAction(pick("hold"))
     case ("line", "dragEnded"):
-        if dx < -60 { command("next") } else if dx > 60 { command("previous") }
+        guard on("swipe") else { return }
+        if dx < -60 { pendingSlide = ("slideLeft", Date()); command("next") }
+        else if dx > 60 { pendingSlide = ("slideRight", Date()); command("previous") }
+    case (_, "dragEnded") where item.hasPrefix("q"):
+        bump()
+        if dx < -40 { queuePage += 1; refresh() } else if dx > 40 { queuePage = max(0, queuePage - 1); refresh() }
     default: break
     }
 }
 plugin.onPress = { item in
-    controlsUntil = Date().addingTimeInterval(6)
+    bump()
+    guard let s = sources[shownId ?? ""] else { return }
     switch item {
     case "prev": command("previous")
     case "play": command("togglePlay")
     case "next": command("next")
-    default: break
+    case "speed":
+        let steps = [1.0, 1.25, 1.5, 1.75, 2]
+        command("setRate", ["rate": steps.first { $0 > s.rate + 0.01 } ?? steps[0]])
+    case "upnext": setMode(.queue, for: 15)
+    case "sources": setMode(.sources, for: 15)
+    case "close": setMode(.line, for: 0)
+    default:
+        if item.hasPrefix("q"), let i = Int(item.dropFirst()), let it = upcomingItems(s).first(where: { $0.index == i }) {
+            command("playQueueItem", ["index": i, "itemId": it.item.str("id") ?? ""])
+            setMode(.line, for: 0)
+        } else if item.hasPrefix("src"), let k = Int(item.dropFirst(3)), connectedSources.indices.contains(k) {
+            pinnedId = connectedSources[k].id
+            shownId = chooseSource()?.id
+            setMode(.line, for: 0)
+        }
     }
 }
 plugin.onSeek = { _, fraction, phase in
-    controlsUntil = Date().addingTimeInterval(6)
-    guard phase == "ended", let d = sources[shownId ?? ""]?.track?.num("duration") else { return }
+    bump()
+    guard phase == "ended", let d = sources[shownId ?? ""]?.duration else { return }
     command("seek", ["position": max(0, min(1, fraction)) * d])
 }
 
-// MARK: - The topic
+// MARK: - The topic, settings, theme
 
 plugin.onPublishers = { topic, list in
     guard topic == "media" else { return }
@@ -240,35 +495,169 @@ plugin.onPublishers = { topic, list in
         s.connected = p.bool("connected") ?? true
         sources[id] = s
     }
-    for (id, s) in sources where !ids.contains(id) { s.connected = false; s.state = nil; s.lyrics = nil }
+    for (id, s) in sources where !ids.contains(id) { s.connected = false; s.state = nil; s.lyrics = nil; s.queue = nil }
+    if let p = pinnedId, !(sources[p]?.connected ?? false) { pinnedId = nil }
     shownId = chooseSource()?.id
-    refresh(force: true)
+    refresh()
 }
 plugin.onTopic = { topic, from, msg in
     guard topic == "media" else { return }
     let s = sources[from] ?? Source(id: from)
     sources[from] = s
     switch msg.str("type") {
+    case "levels":
+        if from == shownId { Visualiser.shared.levels(msg.list("bands")?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? []) }
+        return
     case "state":
         let wasTrack = s.trackId
         s.state = msg
         if s.trackId != wasTrack, s.lyrics?.str("trackId") != s.trackId { s.lyrics = nil }
     case "lyrics": s.lyrics = msg
+    case "queue":
+        if let old = s.queue?.num("revision"), let new = msg.num("revision"), new < old { return }
+        s.queue = msg
     default: return
     }
-    let was = shownId
     shownId = chooseSource()?.id
-    refresh(force: shownId != was || msg.str("type") == "state")
+    refresh()
 }
-plugin.onWelcome = { _ in renderedLayout = ""; lineKey = ""; lastTrackKey = ""; uploadedArt = []; artFor = [:] }
-plugin.onDisconnect = { sources = [:]; shownId = nil }
+plugin.onSettings = { values in
+    opts = values
+    let wantLevels = pick("visualiser") != "off"
+    let topics = wantLevels ? ["media", "media.levels"] : ["media"]
+    if topics != plugin.topics {
+        plugin.topics = topics
+        plugin.request(["type": "subscribe", "topics": topics])
+    }
+    lineKey = ""; refresh()
+}
+plugin.onTheme = { t in
+    if let a = t.str("accent") { themeAccent = a }
+    refresh()
+}
+plugin.onSize = { w, shown in regionWidth = w; visible = shown; Visualiser.shared.reset(); refresh() }
+plugin.onVisible = { v in visible = v; Visualiser.shared.update() }
+plugin.onReleased = { item, b in Visualiser.shared.released(item, b) }
+plugin.onWelcome = { _ in
+    lastSent = []; lineKey = ""; lastTrackKey = ""; uploadedArt = []; artFor = [:]; artColour = [:]
+    plugin.topics = ["media"]; Visualiser.shared.reset()
+}
+plugin.onDisconnect = { sources = [:]; shownId = nil; Visualiser.shared.reset() }
 
-// Line changes, the end of the title card and the controls folding away come from the clock, not from messages,
-// so a 10 Hz timer runs while one of them can happen, and stops when nothing moves (paused, nothing shown).
+// MARK: - The visualiser (fast path)
+
+/// Bars from the shown source's sound levels, drawn into shared memory the host puts on the bar. Only while that
+/// source plays, the bar is visible and the setting is on; it settles to nothing when the music stops, then rests.
+final class Visualiser {
+    static let shared = Visualiser()
+    private var surfaces: [String: GoobBarPlugin.Surface] = [:]
+    private var asked: Set<String> = []
+    private var current: [Double] = []
+    private var target: [Double] = []
+    private var lastLevels = Date.distantPast
+    private var timer: Timer?
+    private var drewEmpty = true
+
+    /// The item to draw into now ("viz" behind the line, "vizc" beside the cover), if any.
+    private var item: (id: String, w: Int, h: Int, bars: Int)? {
+        guard mode == .line, let s = sources[shownId ?? ""], s.capabilities.contains("levels"), s.track != nil else { return nil }
+        switch pick("visualiser") {
+        case "behind": return ("viz", Int(regionWidth * 2), 60, 48)
+        case "compact": return ("vizc", 60, 44, 5)
+        default: return nil
+        }
+    }
+
+    func reset() { surfaces = [:]; asked = []; current = []; target = []; timer?.invalidate(); timer = nil; drewEmpty = true }
+
+    func levels(_ bands: [Double]) {
+        target = bands
+        lastLevels = Date()
+        update()
+    }
+
+    func released(_ item: String, _ b: Int) { surfaces[item]?.free.insert(b) }
+
+    /// Starts or stops the drawing timer (30 a second while something moves).
+    func update() {
+        let playing = sources[shownId ?? ""]?.playing ?? false
+        let want = item != nil && visible && plugin.connected && (playing || !drewEmpty)
+        if want, timer == nil {
+            let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame() }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        } else if !want, let t = timer { t.invalidate(); timer = nil }
+    }
+
+    private func frame() {
+        guard let it = item else { update(); return }
+        guard let sf = surfaces[it.id], sf.width == it.w, sf.height == it.h else {
+            if !asked.contains(it.id) {
+                asked.insert(it.id)
+                plugin.createSurface(it.id, pixelWidth: it.w, pixelHeight: it.h) { [weak self] sf in
+                    guard let self else { return }
+                    self.asked.remove(it.id)
+                    if let sf { self.surfaces[it.id] = sf }
+                }
+            }
+            return
+        }
+        // levels stop coming (paused, or the source stopped sending): fall to nothing
+        let playing = sources[shownId ?? ""]?.playing ?? false
+        let src = playing && Date().timeIntervalSince(lastLevels) < 0.3 ? target : []
+        let resampled: [Double] = (0..<it.bars).map { i in
+            guard src.count > 1 else { return src.first ?? 0 }
+            let pos = Double(i) / Double(max(1, it.bars - 1)) * Double(src.count - 1)
+            let lo = Int(pos), hi = min(src.count - 1, lo + 1), f = pos - Double(lo)
+            return src[lo] * (1 - f) + src[hi] * f
+        }
+        if current.count != it.bars { current = Array(repeating: 0, count: it.bars) }
+        for i in 0..<it.bars { let n = resampled[i]; current[i] = n > current[i] ? n : current[i] * 0.78 + n * 0.22 }
+        let empty = current.allSatisfy { $0 < 0.01 }
+        if empty && drewEmpty { update(); return }
+        guard let b = sf.free.min() else { return }          // the host still has both: skip this frame
+        draw(into: sf, buffer: b, bars: it.bars, compact: it.id == "vizc")
+        plugin.frame(sf, buffer: b)
+        drewEmpty = empty
+        if empty { update() }
+    }
+
+    private func draw(into sf: GoobBarPlugin.Surface, buffer b: Int, bars: Int, compact: Bool) {
+        guard let ctx = CGContext(data: sf.buffer(b), width: sf.width, height: sf.height, bitsPerComponent: 8, bytesPerRow: sf.stride,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return }
+        ctx.clear(CGRect(x: 0, y: 0, width: sf.width, height: sf.height))
+        let v = UInt32(accent.dropFirst(), radix: 16) ?? 0xffffff
+        let colour = CGColor(srgbRed: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255,
+                             alpha: compact ? 1 : 0.3)
+        ctx.setFillColor(colour)
+        let w = CGFloat(sf.width), h = CGFloat(sf.height)
+        if compact {
+            // five bars of 3 pt with 2 pt between, centred, at least 3 pt tall (LyricsBar's compact style)
+            let bw: CGFloat = 6, gap: CGFloat = 4, total = CGFloat(bars) * bw + CGFloat(bars - 1) * gap, x0 = (w - total) / 2
+            for i in 0..<bars {
+                let bh = max(6, CGFloat(current[i]) * (h - 8))
+                ctx.addPath(CGPath(roundedRect: CGRect(x: x0 + CGFloat(i) * (bw + gap), y: (h - bh) / 2, width: bw, height: bh), cornerWidth: 2, cornerHeight: 2, transform: nil))
+            }
+        } else {
+            // 48 bars across the region from the bottom edge, 55 % of each slot wide (LyricsBar's background style)
+            let slot = w / CGFloat(bars), bw = max(4, slot * 0.55)
+            for i in 0..<bars where current[i] >= 0.02 {
+                let bh = max(3, CGFloat(current[i]) * h)
+                ctx.addPath(CGPath(roundedRect: CGRect(x: CGFloat(i) * slot + (slot - bw) / 2, y: 0, width: bw, height: bh), cornerWidth: 3, cornerHeight: 3, transform: nil))
+            }
+        }
+        ctx.fillPath()
+    }
+}
+
+// Line changes, the title card ending, the outro, the paused screen and the modes folding away come from the
+// clock, not from messages, so a 10 Hz timer runs while one of them can happen, and stops when nothing moves.
 var ticker: Timer?
 func keepTicking() {
     let s = sources[shownId ?? ""]
-    let moving = (s?.playing ?? false) || Date() < titleCardUntil || controls
+    let pausedWaiting = s.map { !$0.playing && $0.track != nil && Date().timeIntervalSince(pausedSince ?? Date()) < 11 } ?? false
+    let moving = (s?.playing ?? false) || Date() < titleCardUntil || (mode != .line && !pausedControls) || pausedWaiting
     if moving, ticker == nil {
         ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in refresh() }
     } else if !moving, let t = ticker {

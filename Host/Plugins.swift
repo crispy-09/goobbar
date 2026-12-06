@@ -98,12 +98,17 @@ final class PluginSession {
             reply(m, ["type": "ok"])
         case "subscribe":
             guard let list = m.list("topics") as? [String], list.count <= 16 else { error(m, "invalid", "topics must be a list of names"); return }
-            if let t = list.first(where: { !grants.contains("topic:\($0)") }) { error(m, "denied", "Not allowed to read \(capped(t, 32))"); return }
-            if let t = list.first(where: { $0 != "media" }) { error(m, "unsupported", "No topic \(capped(t, 32))"); return }
+            // `media.levels` (sound levels for a visualiser, from sources that offer them) is part of `media`
+            if let t = list.first(where: { !grants.contains("topic:\($0.split(separator: ".").first.map(String.init) ?? $0)") }) {
+                error(m, "denied", "Not allowed to read \(capped(t, 32))"); return
+            }
+            if let t = list.first(where: { !["media", "media.levels"].contains($0) }) { error(m, "unsupported", "No topic \(capped(t, 32))"); return }
             let new = Set(list).subtracting(topics)
+            let levelsBefore = topics.contains("media.levels")
             topics = Set(list)
             reply(m, ["type": "ok"])
             if new.contains("media") { MediaBridge.shared.snapshot(to: self) }
+            if levelsBefore != topics.contains("media.levels") { MediaBridge.shared.levelsInterestChanged() }
         case "topicRequest":
             guard let topic = m.str("topic"), let to = m.str("to"), let msg = m.obj("msg").flatMap({ SourceCleaner.finite($0) as? JSON }) else {
                 error(m, "invalid", "topic, to and msg are needed"); return
@@ -125,8 +130,11 @@ final class PluginSession {
                 self.replyByteTokens -= Double(((r["data"] as? String)?.utf8.count ?? 0) + 512)
                 self.reply(m, ["type": "topicReply", "msg": r])
             }
-        case "takeover", "createSurface": error(m, "unsupported", "Not in this version of GoobBar yet")
-        case "release", "frame": break
+        case "takeover": error(m, "unsupported", "Not in this version of GoobBar yet")
+        case "release": break
+        case "createSurface": createSurface(m)
+        case "frame": frame(m)
+        case "settings": declareSettings(m)
         case "ping": reply(m, ["type": "ok"])
         case "ok", "error": break                         // replies to the host's pings
         case "bye": conn.hangUp()
@@ -160,14 +168,126 @@ final class PluginSession {
         reply(m, ["type": "welcome", "protocol": 1, "host": ["id": "dev.goob.bar", "version": hostVersion],
                   "bar": ["height": 30, "scale": 2], "grants": Array(grants).sorted()])
         host?.joined(self)
+        conn.send(ThemeWatcher.shared.current.json)
     }
+
+    // MARK: settings (a plugin's switches and choices, shown in GoobBar's menu, kept in config.json)
+
+    /// What the plugin declared, cleaned: `key`, `title`, `kind` (`switch` or `choice`), `default`, and for a
+    /// choice `options` ([{value, title}]).
+    private(set) var settings: [JSON] = []
+
+    private func declareSettings(_ m: JSON) {
+        var out: [JSON] = []
+        for it in m.objs("items").prefix(Limits.settings) {
+            guard let key = it.str("key"), key.range(of: "^[A-Za-z0-9._-]{1,32}$", options: .regularExpression) != nil,
+                  let title = it.str("title"), let kind = it.str("kind"), ["switch", "choice"].contains(kind),
+                  !out.contains(where: { $0.str("key") == key }) else { continue }
+            var o: JSON = ["key": key, "title": capped(title, 100), "kind": kind]
+            if let sec = it.str("section") { o["section"] = capped(sec, 60) }
+            if kind == "switch" {
+                o["default"] = it.bool("default") ?? false
+            } else {
+                let opts = it.objs("options").prefix(8).compactMap { op -> JSON? in
+                    guard let v = op.str("value"), let t = op.str("title") else { return nil }
+                    return ["value": capped(v, 32), "title": capped(t, 60)]
+                }
+                guard !opts.isEmpty else { continue }
+                o["options"] = opts
+                let d = it.str("default")
+                o["default"] = opts.contains { $0.str("value") == d } ? d! : opts[0].str("value")!
+            }
+            out.append(o)
+        }
+        settings = out
+        reply(m, ["type": "ok"])
+        sendSettings()
+        host?.changed?()
+    }
+
+    /// The value of each declared setting: the user's, when it is still a valid one, else the default.
+    var settingValues: JSON {
+        var v: JSON = [:]
+        let stored = cfg.pluginSettings[pluginId] ?? [:]
+        for s in settings {
+            guard let k = s.str("key") else { continue }
+            if s.str("kind") == "switch" { v[k] = stored[k]?.bool ?? s.bool("default") ?? false }
+            else {
+                let ok = s.objs("options").compactMap { $0.str("value") }
+                v[k] = stored[k]?.string.flatMap { ok.contains($0) ? $0 : nil } ?? s.str("default") ?? ""
+            }
+        }
+        return v
+    }
+    func sendSettings() { conn.send(["type": "settings", "values": settingValues]) }
+
+    // MARK: the fast path (docs/plugin-protocol.md, "The fast path")
+
+    final class Surface {
+        let item: String, width: Int, height: Int, stride: Int, buffers: Int
+        let base: UnsafeMutableRawPointer, bytes: Int
+        /// Buffers the plugin has handed over and not yet had back.
+        var hostOwns = Set<Int>()
+        init(item: String, width: Int, height: Int, buffers: Int, base: UnsafeMutableRawPointer, bytes: Int) {
+            self.item = item; self.width = width; self.height = height; self.buffers = buffers
+            stride = width * 4; self.base = base; self.bytes = bytes
+        }
+        deinit { munmap(base, bytes) }
+    }
+    private(set) var surfaces: [String: Surface] = [:]
+    /// Frames shown, for the debug dump.
+    private(set) var framesShown = 0
+
+    private func createSurface(_ m: JSON) {
+        guard grants.contains("surface") else { error(m, "denied", "Not allowed to draw its own pictures"); return }
+        guard let item = m.str("item").map({ capped($0, 64) }),
+              let w = clampedInt(m.num("pixelWidth"), 0, Limits.surfaceWidth), w > 0,
+              let h = clampedInt(m.num("pixelHeight"), 0, Limits.surfaceHeight), h > 0 else {
+            error(m, "invalid", "item, pixelWidth (1–\(Limits.surfaceWidth)) and pixelHeight (1–\(Limits.surfaceHeight)) are needed"); return
+        }
+        let n = clampedInt(m.num("buffers"), 1, 3) ?? 2
+        guard surfaces[item] != nil || surfaces.count < Limits.surfacesPerPlugin else { error(m, "busy", "At most \(Limits.surfacesPerPlugin) surfaces"); return }
+        let bytes = n * w * h * 4
+        // shared memory: a temporary file in the user's own temporary folder, unlinked at once so that only the two
+        // processes hold it (Swift can't call the variadic shm_open; the effect is the same)
+        var path = Array((NSTemporaryDirectory() + "goobbar-surface-XXXXXX").utf8CString)
+        let fd = mkstemp(&path)
+        guard fd >= 0 else { error(m, "internal", "Couldn't make the shared memory"); return }
+        unlink(String(cString: path))
+        guard ftruncate(fd, off_t(bytes)) == 0, let p = mmap(nil, bytes, PROT_READ, MAP_SHARED, fd, 0), p != MAP_FAILED else {
+            close(fd); error(m, "internal", "Couldn't map the shared memory"); return
+        }
+        surfaces[item] = Surface(item: item, width: w, height: h, buffers: n, base: p, bytes: bytes)   // replaces (and unmaps) an older one
+        var body: JSON = ["type": "surface", "item": item, "stride": w * 4, "buffers": n, "pixelWidth": w, "pixelHeight": h,
+                          "format": "BGRA8-premultiplied"]
+        if let id = m["id"] { body["re"] = id }
+        conn.send(body, passing: fd)
+    }
+
+    private func frame(_ m: JSON) {
+        guard let item = m.str("item"), let sf = surfaces[item], let b = clampedInt(m.num("buffer"), -1, 99), b >= 0, b < sf.buffers else { return }
+        // the buffer is the host's until it is released: copied here, then given back at once
+        let off = b * sf.stride * sf.height
+        let data = Data(bytes: sf.base + off, count: sf.stride * sf.height)
+        conn.send(["type": "released", "item": item, "buffer": b])
+        guard let provider = CGDataProvider(data: data as CFData),
+              let img = CGImage(width: sf.width, height: sf.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: sf.stride,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return }
+        for v in allViews(view.list) where v.id == item { (v as? SurfaceItem)?.show(img) }
+        framesShown += 1
+    }
+
+    func dropSurfaces() { surfaces = [:] }
 
     /// The user changed this plugin's grants: tell it, and stop what it may no longer do.
     func regrant() {
         let g = grantsFor(pluginId)
         guard g != grants else { return }
         grants = g
-        topics = topics.filter { g.contains("topic:\($0)") }
+        topics = topics.filter { g.contains("topic:\($0.split(separator: ".").first.map(String.init) ?? $0)") }
+        MediaBridge.shared.levelsInterestChanged()
         conn.send(["type": "grants", "grants": Array(g).sorted()])
     }
 
@@ -221,7 +341,7 @@ final class PluginSession {
         }
     }
 
-    private func allViews(_ l: ItemList) -> [ItemView] {
+    func allViews(_ l: ItemList) -> [ItemView] {
         l.views.flatMap { v -> [ItemView] in [v] + ((v as? GroupItem).map { allViews($0.children) } ?? []) }
     }
 
@@ -398,6 +518,8 @@ final class PluginHost {
             }
             self.sessions.removeAll { $0 === s }
             s.view.stop()
+            s.dropSurfaces()
+            if s.topics.contains("media.levels") { s.topics = []; MediaBridge.shared.levelsInterestChanged() }
             s.view.removeFromSuperview()
             self.bar?.layoutRegions()
             self.changed?()

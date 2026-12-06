@@ -3,7 +3,12 @@
 // artwork. Nothing makes a sound. It exists so GoobBar's media plugin can be built and tested before GoobMusic.
 //
 //   GoobTestSource [--paused] [--latency S] [--no-words] [--quiet] [--queue N] [--claim-id ID] [--hostile] [--speaks N]
-//                  [--flood-lyrics N] [--live]
+//                  [--flood-lyrics N] [--live] [--id-suffix X] [--stopped] [--no-levels]
+//
+// --id-suffix X serves `dev.goob.testsource.X` (named "Test source X"), a second source beside the first, for the
+// media plugin's source chooser. --stopped starts with nothing loaded (`playback: stopped`, `track: null`) until
+// `play`. It offers `rate` (`setRate`, 0.5–3) and the proposed `levels` topic (docs/contract-feedback.md): made-up
+// sound levels, 16 bands at 30 a second, while playing and subscribed (--no-levels leaves the capability out).
 //
 // --queue N makes the queue N items long (the three songs over and over), to exercise the 200-item window,
 // getQueue paging and playQueueItem.
@@ -16,7 +21,9 @@
 // development builds.
 import AppKit
 
-let sourceId = "dev.goob.testsource"
+let idSuffix: String? = { if let i = CommandLine.arguments.firstIndex(of: "--id-suffix"), i + 1 < CommandLine.arguments.count { return CommandLine.arguments[i + 1] }; return nil }()
+let sourceId = "dev.goob.testsource" + (idSuffix.map { "." + $0 } ?? "")
+let sourceName = "Test source" + (idSuffix.map { " " + $0.uppercased() } ?? "")
 /// The consumers allowed (checked by signature), each with the name a refusal names it by: the source refuses
 /// before `hello`, so it has no name from the consumer itself (contract, "After an update, restart").
 let consumersAllowed = ["dev.goob.bar": "GoobBar", "dev.gooblink.mac": "GoobLink"]
@@ -82,8 +89,11 @@ final class Player {
         return (0..<n).map { $0 % tracks.count }
     }()
     /// Where in the queue we are.
-    var index = 0
-    var playing = !args.contains("--paused")
+    var index = idSuffix == nil ? 0 : 1
+    var playing = !args.contains("--paused") && !args.contains("--stopped")
+    /// Nothing loaded (--stopped) until `play`.
+    var stopped = args.contains("--stopped")
+    var rate = 1.0
     var anchorPos = 0.0          // position at anchorAt
     var anchorAt = nowMs()
     var lastActive = nowMs()
@@ -93,13 +103,19 @@ final class Player {
 
     var track: Track { tracks[queue[index]] }
     var position: Double {
-        let p = playing ? anchorPos + (nowMs() - anchorAt) / 1000 : anchorPos
+        let p = playing ? anchorPos + (nowMs() - anchorAt) / 1000 * rate : anchorPos
         return min(max(0, p), track.duration)
     }
 
     private func reanchor(_ pos: Double) { anchorPos = min(max(0, pos), track.duration); anchorAt = nowMs() }
 
-    func play() { guard !playing else { return }; reanchor(position); playing = true; lastActive = nowMs(); onChange?(["state"]) }
+    func play() {
+        guard !playing else { return }
+        let wasStopped = stopped
+        stopped = false
+        reanchor(position); playing = true; lastActive = nowMs(); onChange?(wasStopped ? ["state", "lyrics", "queue"] : ["state"])
+    }
+    func setRate(_ r: Double) { reanchor(position); rate = r; lastActive = nowMs(); onChange?(["state"]) }
     func pause() { guard playing else { return }; reanchor(position); playing = false; lastActive = nowMs(); onChange?(["state"]) }
     func seek(_ p: Double) { reanchor(p); lastActive = nowMs(); onChange?(["state"]) }
     func jump(_ i: Int) {
@@ -138,9 +154,13 @@ func stateJSON() -> JSON {
                 "rate": 1e300, "outputLatency": 1e300, "positionCoarse": false,
                 "can": ["play": false, "pause": true, "next": true, "previous": true, "seek": true], "lastActive": 1e300]
     }
+    if p.stopped {
+        return ["type": "state", "playback": "stopped", "track": NSNull(), "position": 0, "positionAt": nowMs(), "rate": 1.0,
+                "can": ["play": true, "pause": false, "next": false, "previous": false, "seek": false], "lastActive": p.lastActive]
+    }
     return ["type": "state", "playback": p.playing ? "playing" : "paused", "track": trackJSON(p.track),
             "position": (p.position * 1000).rounded() / 1000, "positionAt": nowMs(), "positionCoarse": false,
-            "outputLatency": p.latency, "rate": 1.0,
+            "outputLatency": p.latency, "rate": p.rate,
             "can": ["play": !p.playing, "pause": p.playing, "next": true, "previous": true, "seek": true],
             "lastActive": p.lastActive]
 }
@@ -200,7 +220,8 @@ func artwork(_ id: String, maxSize: Int) -> JSON? {
 
 // MARK: - Consumers
 
-let capabilities = ["play", "pause", "next", "previous", "seek", "queue", "lyrics", "artwork", "playItems"]
+let capabilities = ["play", "pause", "next", "previous", "seek", "queue", "lyrics", "artwork", "playItems", "rate"]
+    + (args.contains("--no-levels") ? [] : ["levels"])
 /// The protocol versions this source speaks. `--speaks N` pretends to speak only N while the descriptor still says
 /// [1] (an out-of-date descriptor), to test a consumer's handling of a `protocol` refusal.
 let supported: [Int] = { if let i = args.firstIndex(of: "--speaks"), i + 1 < args.count, let n = Int(args[i + 1]) { return [n] }; return [1] }()
@@ -283,7 +304,7 @@ final class Consumer {
                 conn.send(e); conn.hangUp(); return
             }
             greeted = true
-            reply(m, ["type": "welcome", "protocol": chosen, "source": ["id": claimedId, "name": "Test source", "kind": "library"],
+            reply(m, ["type": "welcome", "protocol": chosen, "source": ["id": claimedId, "name": sourceName, "kind": "library"],
                       "capabilities": capabilities])
             log("\(who) said hello")
             return
@@ -292,7 +313,7 @@ final class Consumer {
         case "hello": error(m, "protocol", "Already said hello")
         case "subscribe":
             guard let list = m.list("topics") as? [String] else { error(m, "invalid", "topics must be a list of names"); return }
-            let known: Set<String> = ["state", "queue", "lyrics"]
+            let known: Set<String> = Set(["state", "queue", "lyrics"] + (capabilities.contains("levels") ? ["levels"] : []))
             if let bad = list.first(where: { !known.contains($0) }) { error(m, "unsupported", "No topic \(bad)"); return }
             let new = Set(list).subtracting(topics)
             topics = Set(list)
@@ -319,6 +340,9 @@ final class Consumer {
             guard player.queue.indices.contains(i), tracks[player.queue[i]].id == itemId else { error(m, "stale", "The queue has changed"); return }
             player.jump(i); reply(m, ["type": "ok"])
         case "playItems": playItems(m)
+        case "setRate":
+            guard let r = m.num("rate") else { error(m, "invalid", "rate is missing"); return }
+            player.setRate(min(3, max(0.5, r))); reply(m, ["type": "ok"])
         case "getArtwork":
             guard let id = m.str("artworkId") else { error(m, "invalid", "artworkId is missing"); return }
             guard let a = artwork(id, maxSize: clampedInt(m.num("maxSize"), 32, 600) ?? 300) else { error(m, "notFound", "No such artwork"); return }
@@ -360,7 +384,7 @@ unlink(descPath)
 guard let listener = UnixSocket.listen(sockPath) else { log("can't listen (path too long?)"); exit(2) }
 
 func writeDescriptor() {
-    let d: JSON = ["contract": "goob.media-source", "protocols": descriptorProtocols, "id": sourceId, "name": "Test source", "kind": "library",
+    let d: JSON = ["contract": "goob.media-source", "protocols": descriptorProtocols, "id": sourceId, "name": sourceName, "kind": "library",
                    "socket": sockName, "pid": Int(getpid())]
     guard let data = try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted, .sortedKeys]) else { return }
     let tmp = run.appendingPathComponent("\(key).tmp").path
@@ -408,6 +432,27 @@ UnixSocket.acceptLoop(listener) { fd in
 }
 
 Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in player.tick() }
+
+// Made-up sound levels (the proposed `levels` topic): 16 bands, low to high, at 30 a second while playing. A kick on
+// every beat at 120 bpm in the low bands, a hat on the off-beats in the high ones, and a slow wash in between;
+// nothing is listened to. `at` is when the listener hears it (Unix ms), as the proposal says.
+var levelPhase = 0.0
+Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
+    let want = consumers.filter { $0.greeted && $0.topics.contains("levels") }
+    guard !want.isEmpty, player.playing else { return }
+    let t = player.position
+    let beat = t * 2, frac = beat - beat.rounded(.down)
+    let kick = exp(-frac * 7), hat = exp(-abs(frac - 0.5) * 18)
+    levelPhase += 0.03
+    let bands: [Double] = (0..<16).map { i in
+        let x = Double(i) / 15
+        let wash = 0.35 + 0.25 * sin(levelPhase * 2 + x * 5) * sin(t * 0.7 + x * 3)
+        let v = kick * max(0, 1 - x * 2.2) * 0.9 + hat * max(0, x * 1.6 - 0.6) * 0.8 + wash * (1 - abs(x - 0.45)) * 0.7
+        return (min(1, max(0, v + Double.random(in: -0.04...0.04))) * 1000).rounded() / 1000
+    }
+    let m: JSON = ["type": "levels", "at": nowMs(), "bands": bands]
+    for c in want { c.conn.send(m) }
+}
 
 if let i = args.firstIndex(of: "--flood-lyrics"), i + 1 < args.count, let n = Double(args[i + 1]), n > 0 {
     // about 1 MB: 1000 lines of 300 bytes, each with ten words that add up to it

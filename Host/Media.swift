@@ -43,6 +43,8 @@ final class SourceLink {
         self.id = id; self.name = name; self.kind = kind; self.socketPath = socketPath
     }
 
+    /// The topics the host subscribed to at this source.
+    var subscribed: [String] = []
     var publisher: JSON { ["id": id, "name": name, "kind": kind, "connected": welcomed, "capabilities": capabilities] }
 }
 
@@ -208,8 +210,8 @@ final class MediaBridge {
                     if let src = r.obj("source") { l.name = capped(src.str("name") ?? l.name, 100); l.kind = capped(src.str("kind") ?? l.kind, 40) }
                     l.welcomed = true
                     l.attempts = 0
-                    let topics = ["state"] + ["queue", "lyrics"].filter { l.capabilities.contains($0) }
-                    self.send(l, ["type": "subscribe", "topics": topics])
+                    l.subscribed = self.topics(for: l)
+                    self.send(l, ["type": "subscribe", "topics": l.subscribed])
                     self.publishers()
                 }
             }
@@ -239,7 +241,14 @@ final class MediaBridge {
             if let w = l.waiting.removeValue(forKey: re) { w.timer.cancel(); l.timeoutsInRow = 0; w.reply(m) }
             return                                         // a late reply: ignored
         }
-        guard l.welcomed, let type = m.str("type"), ["state", "queue", "lyrics"].contains(type) else { return }
+        guard l.welcomed, let type = m.str("type"), ["state", "queue", "lyrics", "levels"].contains(type) else { return }
+        if type == "levels" {
+            // not kept (it is stale in a moment), and only for plugins that asked for `media.levels`
+            for s in PluginHost.shared.sessions where s.greeted && s.topics.contains("media.levels") {
+                s.conn.sendLatest("media/\(l.id)/levels", ["type": "topic", "topic": "media", "from": l.id, "msg": m])
+            }
+            return
+        }
         received(l, m)
     }
 
@@ -282,6 +291,23 @@ final class MediaBridge {
                 l?.pingOut = nil
                 if r.bool("timedOut") == true { l?.conn?.hangUp() }
             }
+        }
+    }
+
+    /// What the host subscribes to at a source: `state`, `queue` and `lyrics` as far as its capabilities go, and
+    /// `levels` (a proposed addition, docs/contract-feedback.md) only while some plugin reads `media.levels`, so a
+    /// source works out sound levels only while something shows them.
+    private func topics(for l: SourceLink) -> [String] {
+        var t = ["state"] + ["queue", "lyrics"].filter { l.capabilities.contains($0) }
+        let wanted = PluginHost.shared.sessions.contains { $0.greeted && $0.topics.contains("media.levels") }
+        if wanted && l.capabilities.contains("levels") { t.append("levels") }
+        return t
+    }
+    /// A plugin started or stopped reading `media.levels`: subscribe again where that changes what is asked for.
+    func levelsInterestChanged() {
+        for l in links.values where l.welcomed {
+            let t = topics(for: l)
+            if t != l.subscribed { l.subscribed = t; send(l, ["type": "subscribe", "topics": t]) }
         }
     }
 
@@ -346,8 +372,8 @@ final class MediaBridge {
         let c = LineConnection(fd: fd)
         c.transform = SourceCleaner.message
         c.coalesce = { m in
-            guard m["re"] == nil, let t = m.str("type"), ["state", "queue", "lyrics"].contains(t) else { return nil }
-            return (t, t == "state" ? 0.1 : 1)
+            guard m["re"] == nil, let t = m.str("type"), ["state", "queue", "lyrics", "levels"].contains(t) else { return nil }
+            return (t, t == "state" ? 0.1 : t == "levels" ? 1.0 / 30 : 1)
         }
         c.rateLimit = .init(perSecond: 400, burst: 800, bytesPerSecond: 8_388_608, byteBurst: 16_777_216, disconnectAfter: 10)
         c.backlog = 64

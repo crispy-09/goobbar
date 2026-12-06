@@ -128,6 +128,8 @@ enum DebugHooks {
                 if !(w.count > 2 && w[2] == "look") { b.onTap?() }
                 write("strip \(b.id)"); return
             }
+            var up = hit
+            while let c = up { if let l = c as? ItemView, l.leaving { write("leaving \(l.id)"); return }; up = c.superview }
             while let c = v, !(c is ItemView) { v = c.superview }
             guard let item = v as? ItemView, item.allowedTouchTypes.contains(.direct) else {
                 write("nothing (\(hit.map { String(describing: type(of: $0)) } ?? "no view"))"); return

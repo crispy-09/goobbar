@@ -81,6 +81,9 @@ class ItemView: NSView {
     /// Sends a protocol event to the plugin.
     var emit: (JSON) -> Void = { _ in }
     var gestures: Set<String> { Set((spec.list("gestures") as? [String]) ?? []) }
+    /// Dropped from the description and fading out (0.22 s): takes no touches, and lets them through to whatever
+    /// is beneath (an item that stays, gliding into its place) instead of swallowing them meanwhile.
+    var leaving = false
 
     init(id: String, kind: String) {
         self.id = id; self.kind = kind
@@ -116,7 +119,7 @@ class ItemView: NSView {
         super.setFrameSize(s)
         place()
     }
-    override func hitTest(_ p: NSPoint) -> NSView? { bounds.width < 1 ? nil : super.hitTest(p) }
+    override func hitTest(_ p: NSPoint) -> NSView? { bounds.width < 1 || leaving ? nil : super.hitTest(p) }
     func place() {}
 
     // gestures: tap, hold, drag, raw (the same thresholds as LyricsBar)
@@ -932,6 +935,7 @@ final class ItemList {
         for v in old.values {
             specs[v.id] = nil
             v.allowedTouchTypes = []
+            v.leaving = true
             NSAnimationContext.runAnimationGroup({ c in c.duration = Motion.duration; c.timingFunction = Motion.timing; v.animator().alphaValue = 0 },
                                                  completionHandler: { v.removeFromSuperview() })
         }

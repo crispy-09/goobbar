@@ -505,6 +505,19 @@ else
 fi
 hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'background',value:'wallpaper'})" > /dev/null
 
+print "== 23: an item dropped from a region takes no touches while it fades out"
+"$B/GoobProbe" leave > "$H/lv.log" 2>&1 & LP=$!
+if waitfor "$H/lv.log" READY; then
+  sleep 0.6
+  rx=$(hook dump | grep '^dev.goob.probe greeted' | sed -n 's/.* frame=(\([0-9.]*\),.*/\1/p'); rx=${rx%.*}
+  hook tap dev.goob.probe y > /dev/null             # the probe drops x at once; it fades for 0.22 s over y
+  for i in {1..10}; do r=$(hook finger $((rx + 60)) look); [[ "$r" != 'dev.goob.probe x' ]] && break; done
+  expect "[[ '$r' == 'dev.goob.probe y' ]]" "a touch where the dropped item is fading out reaches the item gliding in beneath ($r)"
+else
+  fail "the leave probe didn't start"
+fi
+kill $LP 2>/dev/null
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

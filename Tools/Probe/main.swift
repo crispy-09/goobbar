@@ -17,6 +17,10 @@
 //     flooded with SCM_RIGHTS; a takeover held for ever, at high priority, and after it ended; questions asked
 //     over and over.
 //
+//   GoobProbe leave
+//     A region whose item `x` is dropped (on a tap on `y`) while `y` glides into its place: for the check that a
+//     touch there reaches `y`, not the item fading out.
+//
 //   GoobProbe hostile <case> [seconds]
 //     Speaks the protocol by hand (raw lines, so it can send what JSONSerialization won't) and sends what a broken
 //     or hostile plugin might. Cases:
@@ -152,6 +156,24 @@ func runBanner() {
     p.onTakeoverEnded = { r in say("takeover ended: \(r)") }
     p.onSize = { w, shown in say("size \(w) shown \(shown)") }
     p.onRefused = { c, m in say("refused: \(c): \(m)") }
+    p.start()
+}
+
+// MARK: - leave: an item dropped while another glides under it
+
+/// `GoobProbe leave`: a region with an item `y` (created first), then `x` placed before it; a tap on `y` drops `x`,
+/// and `y` glides back to the left under `x` fading out. A touch there meanwhile must reach `y`.
+func runLeave() {
+    let p = GoobBarPlugin(id: Trust.own?.identifier ?? "dev.goob.probe", name: "Probe", version: "1")
+    p.region = ["min": 300, "ideal": 300, "max": 300, "priority": 90]
+    let y: JSON = ["kind": "text", "id": "y", "text": "stays", "width": "flex", "gestures": ["tap"]]
+    p.onWelcome = { _ in
+        p.render([y])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            p.render([["kind": "button", "id": "x", "title": "goes", "width": 150], y]); say("READY")
+        }
+    }
+    p.onGesture = { item, kind, _ in if item == "y" && kind == "tap" { p.render([y]); say("x dropped") } }
     p.start()
 }
 
@@ -385,6 +407,8 @@ if mode == "trust" {
     runAbuse(args.count > 2 ? args[2] : "")
 } else if mode == "banner" {
     runBanner()
+} else if mode == "leave" {
+    runLeave()
 } else if mode == "connflood" {
     connFlood(seconds: args.count > 2 ? Double(args[2]) ?? 10 : 10, rate: args.count > 3 ? Double(args[3]) : nil)
     exit(0)

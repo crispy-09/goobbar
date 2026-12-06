@@ -15,6 +15,15 @@
     </SettingsRow>
   </SettingsGroup>
 
+  <SettingsGroup title="Buttons" footer="At the right end of the bar. Behind ‹ shows a button only while ‹ is open. Touch Brightness, Volume or Keyboard Brightness for a slider, or slide a finger across the button. The Library button is in Now Playing’s settings.">
+    {#each s.strip as b (b.id)}
+      <SettingsRow title={b.title} description={b.available ? '' : 'Not on this Mac'}>
+        <Segmented value={b.place} disabled={!b.available} options={[{ value: 'bar', label: 'On the Bar' }, { value: 'more', label: 'Behind ‹' }, { value: 'off', label: 'Off' }]}
+          onchange={(v) => send({ type: 'stripButton', id: b.id, value: v })} />
+      </SettingsRow>
+    {/each}
+  </SettingsGroup>
+
   <SettingsGroup title="Menu bar" footer="Without the icon, open GoobBar again from the Applications folder to reach these settings.">
     <SettingsRow title="Show in the menu bar">
       <Switch checked={s.menuBarIcon} onchange={(on) => send({ type: 'menuBarIcon', value: on })} />

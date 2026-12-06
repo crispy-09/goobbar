@@ -130,6 +130,13 @@ The host tells each plugin its size, and whether it is shown:
 
 A hidden plugin keeps its connection and its topics, and may still send `toast`.
 
+### The strip
+
+The right end of the bar belongs to the host's **strip**: buttons that are always there, in LyricsBar's order: ‹ (when something is behind it), then what it shows while open, Brightness, Volume, and after those the buttons plugins added. The user puts each of the host's buttons on the bar, behind ‹ or off (settings, General → Buttons; Brightness and Volume are on the bar by default; Keyboard Brightness, Screenshot, Siri and Regular Touch Bar off). The plugins share the width left of the strip (the rules above); when ‹ opens or a slider is up the strip is wider and the plugins get a new `size`. During a takeover the strip is hidden with everything else.
+
+- **Brightness, Volume, Keyboard Brightness:** a touch replaces the strip with ✕, an icon and a slider for 5 s after the last touch (the icon mutes and unmutes, dims the display to 5 %, or turns the keyboard light off); a finger slid across the button changes the level directly (160 points for the whole range) and a toast says where it is. Volume and mute are the default output device's. **Siri** and **Screenshot** open the system's. **Regular Touch Bar** hands the bar back (GoobBar's item in the Control Strip brings it back).
+- **A plugin's buttons:** `{"type": "stripButtons", "id": 4, "items": [{"id": "library", "symbol": "books.vertical.fill"}]}` puts up to two buttons after the host's (an SF Symbol each, drawn by the host in the strip's one colour; an empty list takes them away; they go when the plugin disconnects). A touch arrives as `{"type": "press", "item": "library", "strip": true}`. **GoobBar's own plugins only**: anyone else gets `denied`. The Swift SDK: `stripButtons(_:)`, and `onPress` gets the id. The media plugin's Library button is one: it sends the source `show` (media source contract), which brings the source's own window to the front; it is there while a connected source has the `show` capability and the plugin's Library Button setting is on.
+
 ### Toasts and takeover
 
 - `toast` (request, grant `toast`): `{"type": "toast", "id": 7, "text": "Copied to the phone", "symbol": "iphone", "seconds": 3}`. The host shows it over the **main region** (the widest shown one) for `seconds` (1–15, default 3). A newer toast replaces an older one. A toast is only looked at: touches on it go to the region beneath, during it and afterwards. Reply `ok`.

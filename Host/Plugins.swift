@@ -42,6 +42,13 @@ final class PluginSession {
     /// When the host last passed this plugin a tap or a press from the user (Ask.swift: a first-party plugin's
     /// `ask` straight after one goes to typing without a second touch).
     private(set) var lastTouch = Date.distantPast
+    /// The buttons this plugin put in the host's strip (`stripButtons`).
+    private(set) var stripButtons: [(id: String, symbol: String)] = []
+    /// One of them was touched: a `press`, marked as coming from the strip.
+    func stripPressed(_ id: String) {
+        lastTouch = Date()
+        conn.send(["type": "press", "item": id, "strip": true])
+    }
     lazy var view = RegionView(emit: { [weak self] m in
         if m.str("type") == "press" || (m.str("type") == "gesture" && m.str("kind") == "tap") { self?.lastTouch = Date() }
         self?.conn.send(m)
@@ -146,6 +153,15 @@ final class PluginSession {
                 self.replyByteTokens -= Double(((r["data"] as? String)?.utf8.count ?? 0) + 512)
                 self.reply(m, ["type": "topicReply", "msg": r])
             }
+        case "stripButtons":
+            // buttons in the host's strip at the right end of the bar (SystemStrip.swift): GoobBar's own plugins
+            guard isFirstParty(pluginId) else { error(m, "denied", "The strip is for GoobBar's own plugins"); return }
+            stripButtons = m.objs("items").prefix(2).compactMap { b in
+                guard let id = b.str("id"), let sym = b.str("symbol"), !id.isEmpty, !sym.isEmpty else { return nil }
+                return (capped(id, 32), capped(sym, 64))
+            }
+            host?.bar?.layoutRegions()
+            reply(m, ["type": "ok"])
         case "takeover": takeover(m)
         case "release": if Takeover.shared.holder === self { Takeover.shared.end("released") }
         case "ask":

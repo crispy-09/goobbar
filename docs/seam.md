@@ -66,8 +66,8 @@ AppKit delivers Touch Bar touches as `NSTouch` (`.direct`) to the view under the
 | Which source is shown (`NowPlayingFilter`, `RecentPlayers`, `Chooser.swift` "which one?", music before browsers) | Media plugin's source choice; Chooser's question becomes a picker the plugin shows |
 | Playback speed button (`Speed.swift`) | Media plugin, from the contract's `rate` capability; the Spotify/Accessibility tricks belong to the Spotify source |
 | Cast button (`AirPlay.swift`) | Later; Spotify Connect part belongs to the Spotify source |
-| Brightness, volume, keyboard light panels with slide-to-adjust (`Sys`, `KeyboardLight`, `SlideOverlay`) | A first-party **system controls plugin** |
-| Esc, Siri, Screenshot buttons | System controls plugin (Esc needs Accessibility) |
+| Brightness, volume, keyboard light panels with slide-to-adjust (`Sys`, `KeyboardLight`, `SlideOverlay`) | **Host** (`SystemStrip.swift`, `System.swift`): a strip at the right end that the host draws and handles. Not a plugin: the levels are the Mac's, not a source's, the strip is always there whatever plugins run, the slider and the slide across a button aren't things a plugin's description can express, and the private calls stay in the one program that already lists its own. Plugins of GoobBar's add buttons to it (`stripButtons`: the media plugin's Library). |
+| Esc, Siri, Screenshot buttons | **Host**, in the same strip (Siri and Screenshot; no Esc: it needs Accessibility) |
 | "Regular Touch Bar" button and the ♪ in the Control Strip | **Host** (it is the host's bar being handed back) |
 | Background: blurred wallpaper / album art / solid colour (`blurredStrip`, `refreshWallpaper`) | **Host** draws the background; a plugin may ask for a tint |
 | Phone notifications, transfer progress (`PhoneHandoff`) | GoobLink's plugin, through host toasts |
@@ -87,7 +87,7 @@ LyricsBar uses all but `removeSystemTrayItem:`; GoobBar uses all seven. All are 
 | `DFRElementSetControlStripPresenceForIdentifier(NSString *, BOOL)` | `DFRFoundation.framework` (C function, `dlsym`) | Shows or hides a registered tray item in the Control Strip. | The ♪ isn't visible. |
 | `DFRSystemModalShowsCloseBoxWhenFrontMost(BOOL)` | `DFRFoundation.framework` | Whether a system modal bar has a ✕ at its left edge. | A ✕ eats ~20 pt and dismisses the bar when touched. |
 
-Content-side private calls (they move with their plugins, not the host): `DisplayServicesGetBrightness` / `SetBrightness` (DisplayServices), `KeyboardBrightnessClient` (CoreBrightness, keyboard light), `AVPlayer.outputContext` (GoobMusic's AirPlay routing).
+The strip's private calls (`Host/System.swift`, looked up by name at run time): `DisplayServicesGetBrightness` / `DisplayServicesSetBrightness(CGDirectDisplayID, float)` (`DisplayServices.framework`; missing: the Brightness button does nothing) and `KeyboardBrightnessClient` (`CoreBrightness.framework`: `copyKeyboardBacklightIDs`, `brightnessForKeyboard:`, `setBrightness:forKeyboard:`; missing, or no backlight: the Keyboard Brightness button isn't offered). The volume and mute use Core Audio's public properties of the default output device. Content-side: `AVPlayer.outputContext` (GoobMusic's AirPlay routing).
 
 **What breaks on a macOS update.** These are the calls MTMR, Pock and BetterTouchTool use, and they have been stable since 10.12.2 apart from the `FunctionBar` → `TouchBar` renaming (hence both names). Apple stopped shipping Touch Bar Macs in 2023; the risk is less a change than removal. Checked on this Mac (macOS 27.2.1) with a small probe: all of the `…TouchBar:` names, `addSystemTrayItem:` (and `removeSystemTrayItem:`) and both DFRFoundation functions exist; the older `…FunctionBar:` names no longer do. Signs of breakage: the bar doesn't appear, or the ♪ doesn't appear, with no error.
 

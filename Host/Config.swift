@@ -40,6 +40,9 @@ struct Config: Codable {
     /// The bar is handed back to the regular Touch Bar.
     var barHidden = false
     var showMenuBarIcon = true
+    /// Where each of the strip's own buttons is (SystemStrip.swift): "bar", "more" (behind ‹) or "off", by button
+    /// id; only what the user changed.
+    var strip: [String: String] = [:]
     /// Plugins' own settings (what each declared with `settings`), only the values the user changed, by plugin id.
     var pluginSettings: [String: [String: SettingValue]] = [:]
 
@@ -62,6 +65,7 @@ struct Config: Codable {
         barHidden = (try? c.decode(Bool.self, forKey: .barHidden)) ?? def.barHidden
         showMenuBarIcon = (try? c.decode(Bool.self, forKey: .showMenuBarIcon)) ?? def.showMenuBarIcon
         pluginSettings = (try? c.decode([String: [String: SettingValue]].self, forKey: .pluginSettings)) ?? def.pluginSettings
+        strip = (try? c.decode([String: String].self, forKey: .strip)) ?? def.strip
     }
 }
 

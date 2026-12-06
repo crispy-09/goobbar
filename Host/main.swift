@@ -57,6 +57,8 @@ final class BarView: NSView {
     private var regions: [RegionView] = []
     /// The host's own mark during a takeover: a close button the plugin can't draw over.
     let takeoverGuard = TakeoverGuard()
+    /// The always-there buttons at the right end (SystemStrip.swift).
+    let strip = SystemStrip(frame: .zero)
     static let edge: CGFloat = 6, between: CGFloat = 8
 
     override init(frame: NSRect) {
@@ -71,6 +73,8 @@ final class BarView: NSView {
         addSubview(bg)
         content.frame = bounds
         addSubview(content)
+        strip.bar = self
+        content.addSubview(strip)
         toastView.wantsLayer = true
         toastView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor     // a frosted capsule, like a pill group
         toastView.layer?.cornerRadius = 7
@@ -118,10 +122,11 @@ final class BarView: NSView {
         regions.removeAll { $0.superview == nil }
         let live = PluginHost.shared.sessions.filter { $0.greeted && ($0.region != nil || $0 === Takeover.shared.holder) }
         let ordered = Self.inOrder(live)
-        let avail = barSize.width - 2 * Self.edge
+        var avail = barSize.width - 2 * Self.edge
         // a takeover: its plugin alone, across the whole bar but for the host's close button (and, for a
         // third-party plugin, its name) at the left edge; everyone else is told it isn't shown meanwhile
         if let t = Takeover.shared.holder, t.greeted {
+            strip.isHidden = true
             let gw = takeoverGuard.show(for: t)
             takeoverGuard.frame = NSRect(x: Self.edge, y: 0, width: gw, height: barSize.height)
             content.addSubview(takeoverGuard, positioned: .above, relativeTo: nil)
@@ -135,6 +140,15 @@ final class BarView: NSView {
             return
         }
         takeoverGuard.removeFromSuperview()
+        // the strip of buttons keeps the right end; the plugins share what is left of it
+        strip.rebuild()
+        let sw = strip.wanted
+        strip.isHidden = sw <= 0
+        if sw > 0 {
+            let f = NSRect(x: Self.edge + avail - sw, y: 0, width: sw, height: barSize.height)
+            if strip.frame != f { strip.frame = f }
+            avail -= sw + Self.between
+        }
         var shown = ordered
         func room(_ list: [PluginSession]) -> Double { Double(avail - Self.between * CGFloat(max(0, list.count - 1))) }
         // 1. everyone gets min; drop the lowest priority (ties: the one placed last) until it fits
@@ -359,7 +373,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         ThemeWatcher.shared.start()
 
         NotificationCenter.default.addObserver(forName: ConfigStore.changed, object: nil, queue: .main) { [weak self] _ in
-            self?.wallpaperKey = ""; self?.refreshBackground(); self?.updateStatusItem(); SettingsWindow.shared.push()
+            self?.wallpaperKey = ""; self?.refreshBackground(); self?.updateStatusItem(); self?.view.layoutRegions(); SettingsWindow.shared.push()
         }
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(self, selector: #selector(present), name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -383,7 +397,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(wallpaperChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refreshBackground() }
+        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refreshBackground(); self?.view.strip.refresh() }
 
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)

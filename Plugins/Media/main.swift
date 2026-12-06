@@ -44,6 +44,7 @@ plugin.settings = [
     choice("hold", "Hold on the Line", "controls", [("controls", "Show Controls"), ("pause", "Play or Pause"), ("none", "Nothing")], section: "Bar"),
     toggle("swipe", "Swipe for Next and Previous", true, section: "Bar"),
     toggle("lineLike", "Like Button Beside the Line", false, section: "Bar"),
+    toggle("library", "Library Button", true, section: "Bar"),
     toggle("queue", "Up Next", true, section: "Controls"),
     toggle("queueEdit", "Edit Up Next", true, section: "Controls"),
     toggle("like", "Like Button", true, section: "Controls"),
@@ -419,6 +420,7 @@ func upcomingItems(_ s: Source) -> [(index: Int, item: JSON)] {
 func refresh() {
     defer { keepTicking() }
     guard plugin.connected else { return }
+    syncLibraryButton()
     if mode != .line, Date() >= modeUntil, !(mode == .controls && pausedControls) { mode = .line }
     let s = sources[shownId ?? ""]
     if let s, s.track != nil {
@@ -501,6 +503,23 @@ func coverColour(_ data: Data) -> String? {
     let p = bri * (1 - sat), q = bri * (1 - f * sat), t = bri * (1 - (1 - f) * sat)
     let (R, G, B): (Double, Double, Double) = [(bri, t, p), (q, bri, p), (p, bri, t), (p, q, bri), (t, p, bri), (bri, p, q)][i]
     return String(format: "#%02x%02x%02x", Int(R * 255), Int(G * 255), Int(B * 255))
+}
+
+// MARK: - The Library button (in the host's strip, right of the system's buttons, as on LyricsBar)
+
+/// The source whose window the Library button opens: the one shown if it has a window to show (`show`), else a
+/// connected music library that has.
+var libraryFor: String? {
+    guard on("library") else { return nil }
+    if let s = sources[shownId ?? ""], s.capabilities.contains("show") { return s.id }
+    return sources.values.filter { $0.connected && $0.capabilities.contains("show") }.map(\.id).sorted().first
+}
+var libraryShown: Bool?
+func syncLibraryButton() {
+    let want = libraryFor != nil
+    guard plugin.connected, want != libraryShown else { return }
+    libraryShown = want
+    plugin.stripButtons(want ? [["id": "library", "symbol": "books.vertical.fill"]] : [])
 }
 
 // MARK: - Commands
@@ -592,6 +611,8 @@ plugin.onStrip = { item, action, e in
     }
 }
 plugin.onPress = { item in
+    // the Library button in the host's strip: the source's own window comes to the front
+    if item == "library" { if let id = libraryFor { command("show", to: id) }; return }
     bump()
     guard let s = sources[shownId ?? ""] else { return }
     switch item {
@@ -709,6 +730,7 @@ plugin.onVisible = { v in visible = v; syncTopics(); Visualiser.shared.update() 
 plugin.onReleased = { item, b in Visualiser.shared.released(item, b) }
 plugin.onWelcome = { _ in
     lastSent = []; lineKey = ""; lastTrackKey = ""; uploadedArt = []; artFor = [:]; artColour = [:]; sentBackground = nil
+    libraryShown = nil
     plugin.topics = ["media"]; Visualiser.shared.reset()
 }
 plugin.onDisconnect = { sources = [:]; shownId = nil; Visualiser.shared.reset() }

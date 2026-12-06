@@ -31,6 +31,11 @@
 //                                (the bar's hit test, then up to the item that takes touches): taps that item and
 //                                answers "<plugin> <item>", or "nothing (<what was hit>)" when no item gets it;
 //                                with `look` it only answers
+//   strip tap <id>               a tap on one of the strip's buttons as shown now (more, brightness, volume, keyboard,
+//                                siri, screenshot, regular, a plugin's button; with the slider open: close, icon)
+//   strip slide <id> <d>         a finger slid across a level's button, d as a fraction of the range (0.1, -0.1)
+//   strip set <f>                the open slider moved to f (0–1)
+//   strip place <id> <place>     what the settings do: bar, more or off
 //   takeoverforget | askforget   forgets the pauses plugins must take between takeovers, or between questions
 //                                (for the checks)
 //   settingsjs <script>          runs a line of script in the settings page, its result to debug.out
@@ -112,6 +117,10 @@ enum DebugHooks {
             let p = bar.content.convert(NSPoint(x: x, y: Double(barSize.height) / 2), to: bar.superview)
             let hit = bar.hitTest(p)
             var v = hit
+            if let b = hit as? StripButton {
+                if !(w.count > 2 && w[2] == "look") { b.onTap?() }
+                write("strip \(b.id)"); return
+            }
             while let c = v, !(c is ItemView) { v = c.superview }
             guard let item = v as? ItemView, item.allowedTouchTypes.contains(.direct) else {
                 write("nothing (\(hit.map { String(describing: type(of: $0)) } ?? "no view"))"); return
@@ -121,6 +130,18 @@ enum DebugHooks {
             let owner = PluginHost.shared.sessions.first { $0.view === r }?.pluginId ?? "?"
             if !(w.count > 2 && w[2] == "look") { if item is ButtonItem { item.tapped() } else { item.send("tap") } }
             write("\(owner) \(item.id)")
+        case "strip":
+            guard let strip = bar?.strip, w.count >= 3 else { write("strip tap|slide|set|place …"); return }
+            let rest = w.dropFirst(2).joined(separator: " ").split(separator: " ").map(String.init)
+            switch w[1] {
+            case "tap": if let b = strip.debugButton(rest[0]) { b.onTap?(); write("ok") } else { write("no such button") }
+            case "slide":
+                if rest.count > 1, let d = Float(rest[1]), let b = strip.debugButton(rest[0]), let f = b.onSlide { f(d); write("ok") } else { write("no such level") }
+            case "set": write(Double(rest[0]).map { strip.debugSlider($0) } == true ? "ok" : "no slider")
+            case "place":
+                if rest.count > 1, SystemStrip.order.contains(rest[0]), ["bar", "more", "off"].contains(rest[1]) { ConfigStore.shared.c.strip[rest[0]] = rest[1]; write("ok") } else { write("refused") }
+            default: write("strip tap|slide|set|place …")
+            }
         case "settings": SettingsWindow.shared.show(); write("ok")
         case "addplugin":
             // what "Add Plugin…" and a drop do with the chosen bundle (the file chooser itself needs a pointer)
@@ -219,6 +240,7 @@ enum DebugHooks {
         s += "presented=\((NSApp.delegate as? App)?.presented ?? false) lockedAway=\((NSApp.delegate as? App)?.lockedAway ?? false) background=\(((NSApp.delegate as? App)?.wallpaperKey ?? "").prefix(60))\n"
         s += "login=\(SettingsWindow.loginStatus) \(SettingsWindow.shared.debugCounts)\n"
         s += "takeover=\(Takeover.shared.holder?.pluginId ?? "none") priority=\(Takeover.shared.priority) guard=\(bar?.takeoverGuard.superview != nil) guardLabel=\(bar?.takeoverGuard.label.stringValue ?? "") \(Ask.shared.debugState)\n"
+        s += "\(bar?.strip.debugState ?? "") volume=\(String(format: "%.2f", Sys.volume)) muted=\(Sys.muted) brightness=\(String(format: "%.2f", Sys.brightness)) keyboard=\(KeyboardLight.available ? String(format: "%.2f", KeyboardLight.level) : "none")\n"
         s += "folderProblem=\(MediaBridge.shared.folderProblem ?? "none") closedAtAccept=\(PluginHost.shared.closedAtAccept) sessions=\(PluginHost.shared.sessions.count)\n"
         for r in PluginHost.shared.waiting { s += "waiting \(r.signer): \(r.identifier)\(r.installed ? " (installed)" : "")\n" }
         for id in cfg.approved.keys.sorted() { s += "grants \(id)=\(grantsFor(id).sorted())\n" }

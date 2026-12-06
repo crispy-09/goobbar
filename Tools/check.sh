@@ -145,7 +145,9 @@ kill $RP 2>/dev/null
 hook grant dev.goob.probe ask off > /dev/null
 
 print "== 5: settings window"
-hook settings > /dev/null; sleep 2
+# the page is loaded once it has drawn its panes (a first start of the web view can take a few seconds)
+settingsup() { hook settings > /dev/null; for i in {1..40}; do [[ "$(hook settingsjs "document.body.textContent.includes('Touch Bar') ? 'up' : 'no'")" == up ]] && return 0; sleep 0.5; done; return 1 }
+expect "settingsup" "the settings page loads"
 hook settingsjs "location.href='https://example.com/'" > /dev/null; sleep 1
 hook settingsjs "var f=document.createElement('iframe'); f.src='https://example.com/frame'; document.body.appendChild(f); 1" > /dev/null; sleep 1
 hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'setting',id:'dev.goob.bar.media',key:'evil',value:'x'})" > /dev/null
@@ -270,6 +272,42 @@ expect "media" "after the takeover grant was revoked"
 banner 20; kill $BP; sleep 0.8
 expect "media" "after the plugin holding the bar went away"
 expect "hook dump | grep -q 'takeover=none .*guard=false'" "and nothing of a takeover is left on the bar"
+
+print "== 14: the strip of buttons at the right end (brightness, volume, the media plugin's Library)"
+strip() { hook dump | grep '^strip=' }
+expect "strip | grep -q '^strip=brightness,volume,library expanded=false panel=none'" "brightness, volume and the media plugin's Library button are on the bar"
+expect "[[ \"\$(hook finger 985 look)\" == 'strip library' && \"\$(hook finger 840 look)\" == 'strip brightness' && \"\$(hook finger 500 look)\" == 'dev.goob.bar.media '* ]]" "touches reach the strip's buttons, and the media plugin beside them"
+hook finger 985 > /dev/null
+expect "waitfor '$H/ts.log' 'asked for the window (show)'" "Library asks the source for its window (show)"
+hook set media library false > /dev/null; sleep 0.5
+expect "strip | grep -q '^strip=brightness,volume expanded'" "the media plugin's Library Button switch takes it away"
+hook set media library true > /dev/null; sleep 0.5
+settingsup
+hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'stripButton',id:'siri',value:'more'})" > /dev/null
+hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'stripButton',id:'evil',value:'bar'})" > /dev/null
+hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'stripButton',id:'volume',value:'everywhere'})" > /dev/null
+sleep 0.5
+expect "strip | grep -q '^strip=more,brightness,volume,library expanded=false' && ! grep -q 'evil\|everywhere' '$H/config.json'" "the settings put a button behind ‹; an unknown button or place is refused"
+expect "[[ \$(hook settingsjs \"document.body.textContent.includes('Regular Touch Bar') && document.body.textContent.includes('Behind') ? 'yes' : 'no'\") == yes ]]" "the settings page lists the strip's buttons"
+hook strip tap more > /dev/null; sleep 0.2
+expect "strip | grep -q '^strip=more,siri,brightness,volume,library expanded=true'" "‹ shows what is behind it"
+hook strip tap brightness > /dev/null; sleep 0.2
+expect "strip | grep -q '^strip=close,icon,slider expanded=false panel=brightness'" "a touch on Brightness opens its slider in the strip's place"
+hook strip tap close > /dev/null; sleep 0.2
+expect "strip | grep -q '^strip=more,brightness,volume,library expanded=false panel=none'" "✕ closes it"
+hook takeoverforget > /dev/null
+"$B/GoobProbe" banner normal 3 hold strip > "$H/sb.log" 2>&1 & SP=$!
+waitfor "$H/sb.log" "takeover normal: true"; sleep 0.3
+d=$(strip)
+expect "grep -q 'stripButtons: error denied' '$H/sb.log' && ! print -r -- \"\$d\" | grep -q probe" "a third-party plugin gets no button in the strip"
+expect "print -r -- \"\$d\" | grep -q 'hidden=true' && [[ \"\$(hook finger 985 look)\" != strip* ]]" "a takeover has the whole bar: the strip is hidden and takes no touches"
+waitfor "$H/sb.log" "takeover ended: timeout"; sleep 0.4; kill $SP 2>/dev/null
+hook takeoverforget > /dev/null
+"$B/GoobProbeFirstParty" banner normal 2 hold strip > "$H/sb.log" 2>&1 & SP=$!
+waitfor "$H/sb.log" "takeover ended: timeout"; sleep 0.4
+expect "strip | grep -q '^strip=more,brightness,volume,library,probe expanded=false panel=none .*hidden=false'" "one of GoobBar's own plugins adds a button, after the system's"
+kill $SP 2>/dev/null; sleep 0.8
+expect "strip | grep -q '^strip=more,brightness,volume,library expanded'" "and it goes with the plugin"
 
 alive || fail "the host is still running at the end"
 print

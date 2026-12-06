@@ -194,7 +194,10 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
         }
         var bar: JSON = ["shown": app?.presented ?? false, "hidden": cfg.barHidden]
         if let a = app, a.yieldToLyricsBar && a.lyricsBarRunning && !cfg.barHidden { bar["lyricsBar"] = true }
-        return ["bar": bar, "background": cfg.background, "menuBarIcon": cfg.showMenuBarIcon, "login": Self.loginStatus, "loginError": loginError ?? NSNull(),
+        let strip: [JSON] = SystemStrip.order.reversed().map { id in
+            ["id": id, "title": SystemStrip.titles[id] ?? id, "place": SystemStrip.place(id), "available": id != "keyboard" || KeyboardLight.available]
+        }
+        return ["bar": bar, "strip": strip, "background": cfg.background, "menuBarIcon": cfg.showMenuBarIcon, "login": Self.loginStatus, "loginError": loginError ?? NSNull(),
                 "plugins": pluginList(), "added": added ?? NSNull(), "sources": sources,
                 "folderProblem": MediaBridge.shared.folderProblem ?? NSNull(), "theme": ThemeWatcher.shared.pageState()]
     }
@@ -245,6 +248,8 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
         switch type {
         case "ready": loaded = true
         case "background": if let v = m["value"] as? String, ["wallpaper", "black", "artwork"].contains(v) { ConfigStore.shared.c.background = v }
+        case "stripButton":
+            if let b = m["id"] as? String, SystemStrip.order.contains(b), let v = m["value"] as? String, ["bar", "more", "off"].contains(v) { ConfigStore.shared.c.strip[b] = v }
         case "menuBarIcon": if let v = m["value"] as? Bool { ConfigStore.shared.c.showMenuBarIcon = v }
         case "barShown":
             if let v = m["value"] as? Bool { if v { app?.takeFromLyricsBar() } else { app?.setBarHidden(true) } }

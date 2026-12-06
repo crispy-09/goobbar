@@ -110,10 +110,11 @@ func runTrust() {
 
 // MARK: - banner: takeover and ask, as a notification plugin would use them
 
-/// `GoobProbe banner [normal|high] [seconds] [ask] [hold]`: no region of its own; takes the bar over with a
+/// `GoobProbe banner [normal|high] [seconds] [ask] [hold] [strip]`: no region of its own; takes the bar over with a
 /// banner, releases it after half the time (with `hold`: never by itself), and with `ask` asks for a reply first.
 /// A tap on the banner's text gives the bar back and shows a toast (what GoobLink's plugin does when a notification
 /// is opened on the phone); its Clear button only gives the bar back, and its Reply button gives the bar back and asks for a reply.
+/// With `strip` it also asks for a button in the host's strip (for GoobBar's own plugins only).
 func runBanner() {
     let p = GoobBarPlugin(id: Trust.own?.identifier ?? "dev.goob.probe", name: "Probe Banner", version: "1")
     p.region = nil
@@ -125,6 +126,9 @@ func runBanner() {
                   ["kind": "text", "id": "t", "text": "Probe banner (\(pri))", "size": 15, "gap": 6, "width": "flex", "gestures": ["tap"]],
                   ["kind": "button", "id": "reply", "title": "Reply", "style": "pill"],
                   ["kind": "button", "id": "clear", "title": "Clear", "style": "pill"]])
+        if args.contains("strip") {
+            p.request(["type": "stripButtons", "items": [["id": "probe", "symbol": "ladybug"]]]) { say("stripButtons: \($0.str("type") ?? "?") \($0.str("code") ?? "")") }
+        }
         p.takeover(seconds: secs, priority: pri) { ok in
             say("takeover \(pri): \(ok)")
             guard ok else { return }

@@ -8,7 +8,7 @@
 // --id-suffix X serves `dev.goob.testsource.X` (named "Test source X"), a second source beside the first, for the
 // media plugin's source chooser. --stopped starts with nothing loaded (`playback: stopped`, `track: null`) until
 // `play`. It offers `rate` (`setRate`, 0.5–3), `volume` (`setVolume`), `like` (`setLiked`, kept in memory only),
-// `queueEdit` (`moveQueueItem`, `removeQueueItem`, `clearQueue`) and the `levels` topic: made-up sound levels, 16
+// `queueEdit` (`moveQueueItem`, `removeQueueItem`, `clearQueue`), `show` (it has no window: logged) and the `levels` topic: made-up sound levels, 16
 // bands at 30 a second, while playing and subscribed, one all-zero message when playback stops, and a message
 // dropped rather than queued when the consumer is behind (--no-levels leaves the capability out).
 //
@@ -262,7 +262,7 @@ func artwork(_ id: String, maxSize: Int) -> JSON? {
 
 /// --kind K: the kind it says it is (library by default; `system` to stand in for "whatever else plays").
 let sourceKind: String = { if let i = args.firstIndex(of: "--kind"), i + 1 < args.count { return args[i + 1] }; return "library" }()
-let capabilities = ["play", "pause", "next", "previous", "seek", "queue", "lyrics", "artwork", "playItems", "rate", "volume", "like", "queueEdit"]
+let capabilities = ["play", "pause", "next", "previous", "seek", "queue", "lyrics", "artwork", "playItems", "rate", "volume", "like", "queueEdit", "show"]
     + (args.contains("--no-levels") ? [] : ["levels"])
 /// The protocol versions this source speaks. `--speaks N` pretends to speak only N while the descriptor still says
 /// [1] (an out-of-date descriptor), to test a consumer's handling of a `protocol` refusal.
@@ -394,6 +394,9 @@ final class Consumer {
             }
             reply(m, ["type": "ok"])
         case "clearQueue": player.clearAfter(); log("\(who) cleared the queue"); reply(m, ["type": "ok"])
+        case "show":                                        // it has no window: it says so, also with --quiet
+            FileHandle.standardError.write("testsource: \(who) asked for the window (show)\n".data(using: .utf8)!)
+            reply(m, ["type": "ok"])
         case "setLiked":
             guard let l = m.bool("liked") else { error(m, "invalid", "liked is missing"); return }
             if let t = m.str("trackId"), t != player.track.id { error(m, "stale", "Another song is playing now"); return }

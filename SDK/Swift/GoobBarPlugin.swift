@@ -230,6 +230,10 @@ final class GoobBarPlugin {
         request(["type": "takeover", "seconds": seconds, "priority": priority]) { done?($0.str("type") == "ok") }
     }
     func release() { send(["type": "release"]) }
+    /// Buttons in the host's strip at the right end of the bar (GoobBar's own plugins; at most two, a symbol each):
+    /// `[["id": "library", "symbol": "books.vertical.fill"]]`. A touch arrives through `onPress` with the id.
+    /// An empty list takes them away.
+    func stripButtons(_ items: [JSON]) { request(["type": "stripButtons", "items": items]) }
     /// A line of text from the user (a quick reply): the host shows `prompt` on the bar and the reply is typed there. `done`
     /// gets the text, or nil when the user cancelled (or it timed out, or another plugin is asking).
     func ask(prompt: String, placeholder: String = "", text: String = "", seconds: Double = 120, _ done: @escaping (String?) -> Void) {

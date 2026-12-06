@@ -1,45 +1,65 @@
+<!-- Every plugin GoobBar knows, in one list: a row each with its icon, name, who signed it and its status, a switch
+     (Allow and Deny instead while it waits) and the way into its own page. "Add Plugin…" copies a .goobplugin into
+     GoobBar's Plugins folder; so does dropping one on the window. -->
 <script>
-  import { SettingsPane, SettingsGroup, SettingsRow, Switch, Button } from '@goobkit/ui'
+  import { SettingsGroup, Switch, Button, Notice } from '@goobkit/ui'
+  import ChevronRight from '@lucide/svelte/icons/chevron-right'
+  import Plus from '@lucide/svelte/icons/plus'
+  import Pane from '../lib/Pane.svelte'
   import { host, send } from '../bridge.svelte.js'
+  import { openPlugin } from '../lib/nav.svelte.js'
+  import { pluginIcon } from '../lib/icons.js'
   const s = $derived(host.s)
-  const grantNames = { toast: 'Show messages', 'topic:media': 'Read what is playing', 'topic:media:command': 'Control playback',
-                       takeover: 'Take the whole bar for a moment', ask: 'Ask you to type a reply', surface: 'Draw its own pictures' }
+  const stop = (e) => e.stopPropagation()
+  const key = (id) => (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPlugin(id) } }
 </script>
 
-<SettingsPane title="Plugins">
-  {#each s.plugins as p (p.id)}
-    <SettingsGroup title={p.name}>
-      <SettingsRow title="On" description={p.status}>
-        {#if p.stopped}<Button size="sm" onclick={() => send({ type: 'startAgain', id: p.id })}>Start Again</Button>{/if}
-        <Switch checked={p.on} onchange={(on) => send({ type: 'pluginOn', id: p.id, value: on })} />
-      </SettingsRow>
-      {#each p.grants as g (g.id)}
-        <SettingsRow title={grantNames[g.id] ?? g.id}>
-          <Switch checked={g.on} onchange={(on) => send({ type: 'grant', id: p.id, grant: g.id, value: on })} />
-        </SettingsRow>
-      {/each}
-      {#if p.approved}
-        <SettingsRow title="Approval" description="Allowed by you; revoking stops it until you allow it again.">
-          <Button size="sm" variant="danger" onclick={() => send({ type: 'revoke', id: p.id })}>Revoke</Button>
-        </SettingsRow>
-      {/if}
-    </SettingsGroup>
-  {/each}
-
-  {#if s.waiting.length || s.denied.length}
-    <SettingsGroup title="Other plugins" footer="Plugins from other developers run only once you allow them.">
-      {#each s.waiting as w (w.id)}
-        <SettingsRow title={w.signer} description={w.replaces ? `Signed as ${w.id}; a different program was allowed under this name before` : `Signed as ${w.id}`}>
-          <Button size="sm" onclick={() => send({ type: 'deny', id: w.id })}>Deny</Button>
-          <Button size="sm" variant="primary" disabled={!w.canAllow} onclick={() => send({ type: 'approve', id: w.id })}>{w.replaces ? 'Allow Instead' : 'Allow'}</Button>
-        </SettingsRow>
-      {/each}
-      {#each s.denied as d (d.id)}
-        <SettingsRow title={d.id} description="Denied">
-          <Button size="sm" onclick={() => send({ type: 'forget', id: d.id })}>Forget</Button>
-          {#if d.canAllow}<Button size="sm" onclick={() => send({ type: 'approve', id: d.id })}>Allow</Button>{/if}
-        </SettingsRow>
-      {/each}
-    </SettingsGroup>
+<Pane title="Plugins">
+  {#snippet actions()}
+    <Button icon={Plus} onclick={() => send({ type: 'addPlugin' })}>Add Plugin…</Button>
+  {/snippet}
+  {#if s.added}
+    <Notice tone={s.added.tone} ondismiss={s.added.tone === 'info' ? undefined : () => send({ type: 'dismissAdded' })}>{s.added.text}</Notice>
   {/if}
-</SettingsPane>
+  <SettingsGroup footer="Plugins from other developers run only once you allow them. Drop a .goobplugin here to add it.">
+    {#each s.plugins as p (p.id)}
+      {@const Icon = pluginIcon(p)}
+      <div class="row" role="button" tabindex="0" onclick={() => openPlugin(p.id)} onkeydown={key(p.id)} aria-label="{p.name}, {p.status}">
+        <span class="icon"><Icon size={18} strokeWidth={2} aria-hidden="true" /></span>
+        <div class="text">
+          <span class="name">{p.name}</span>
+          <span class="sub">{p.signer} · {p.status}</span>
+        </div>
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions (the controls take the keys) -->
+        <div class="control" onclick={stop}>
+          {#if p.state === 'waiting'}
+            <Button size="sm" onclick={() => send({ type: 'deny', id: p.id })}>Deny</Button>
+            <Button size="sm" variant="primary" disabled={!p.canAllow} onclick={() => send({ type: 'approve', id: p.id })}>Allow</Button>
+          {:else if p.state !== 'denied'}
+            <Switch label="{p.name} on" checked={p.on} onchange={(on) => send({ type: 'pluginOn', id: p.id, value: on })} />
+          {/if}
+        </div>
+        <span class="chevron"><ChevronRight size={16} strokeWidth={2} aria-hidden="true" /></span>
+      </div>
+    {:else}
+      <div class="row empty">No plugins yet.</div>
+    {/each}
+  </SettingsGroup>
+</Pane>
+
+<style>
+  .row {
+    display: flex; align-items: center; gap: var(--space-5); min-height: 52px; padding: var(--space-3) var(--space-4) var(--space-3) var(--space-5);
+    cursor: default; outline: none;
+  }
+  .row:hover { background: var(--hover); }
+  .row:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+  .icon { color: var(--text-2); display: grid; place-items: center; flex: none; }
+  .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .name { font-size: var(--text-base); }
+  .sub { font-size: var(--text-sm); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .control { flex: none; display: flex; align-items: center; gap: var(--space-4); }
+  .chevron { color: var(--text-3); display: grid; place-items: center; flex: none; }
+  .empty { color: var(--text-2); font-size: var(--text-sm); }
+  .empty:hover { background: none; }
+</style>

@@ -150,6 +150,32 @@ p=$(hook pagetheme)
 print -r -- "$p" | grep -o '"external":{[^}]*}[^}]*}[^}]*}'
 expect "print -r -- \"\$p\" | grep -q aabbcc && ! print -r -- \"\$p\" | grep -qE 'script|payload|deep'" "only checked colours reach the settings page"
 
+print "== 11: adding and removing plugins (Add Plugin…, a drop, Remove)"
+X="$H/x"; mkdir -p "$X/Empty.goobplugin"
+ln -s /etc "$X/Link.goobplugin"
+cp -R "$B/Probe.goobplugin" "$X/Tampered.goobplugin"; print x >> "$X/Tampered.goobplugin/Contents/MacOS/GoobProbe"
+cp -R "$B/Probe.goobplugin" "$X/Out.goobplugin"; ln -s /etc/hosts "$X/Out.goobplugin/Contents/hosts"
+expect "hook addplugin $B/GoobProbe | grep -q refused" "a program that isn't a .goobplugin is refused"
+expect "hook addplugin $X/Empty.goobplugin | grep -q refused" "an empty bundle is refused"
+expect "hook addplugin $X/Link.goobplugin | grep -q refused" "a bundle that is a symbolic link is refused"
+expect "hook addplugin $X/Tampered.goobplugin | grep -q refused" "a bundle changed after signing is refused"
+expect "hook addplugin $X/Out.goobplugin | grep -q refused" "a bundle with a link out of itself is refused"
+expect "hook addplugin $B/GoobBar.app/Contents/PlugIns/Media.goobplugin | grep -q refused" "a copy of a built-in plugin is refused"
+expect "[[ \$(ls -A $H/Plugins 2>/dev/null | wc -l) -eq 0 ]]" "nothing refused was left in Plugins/"
+# the probe bundle under an id nothing above has approved
+cp -R "$B/Probe.goobplugin" "$X/Weather.goobplugin"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier dev.example.weather" "$X/Weather.goobplugin/Contents/Info.plist"
+codesign --force --identifier dev.example.weather -s - "$X/Weather.goobplugin" 2>/dev/null
+expect "hook addplugin $X/Weather.goobplugin | grep -q 'added dev.example.weather'" "a signed bundle is added as Plugins/<id>.goobplugin"
+d=$(hook dump)
+expect "print -r -- \"\$d\" | grep -q 'launcher dev.example.weather: Waiting' && ! grep -q 'dev.example.weather' $H/config.json" "an added third-party plugin waits to be allowed (nothing approved)"
+hook approve dev.example.weather > /dev/null; sleep 1.5
+expect "hook dump | grep -q 'launcher dev.example.weather: Running'" "allowed, it runs"
+expect "[[ \$(hook removeplugin dev.goob.bar.media) == refused ]]" "a built-in plugin can't be removed"
+expect "[[ \$(hook removeplugin dev.example.weather) == removed && ! -e $H/Plugins/dev.example.weather.goobplugin ]] && ! grep -q 'dev.example.weather' $H/config.json" "Remove deletes the copy, its approval and its settings"
+sleep 3
+expect "! pgrep -f '$H/Plugins/' > /dev/null" "and the removed plugin isn't running"
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

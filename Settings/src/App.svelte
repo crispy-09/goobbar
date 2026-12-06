@@ -1,40 +1,42 @@
-<!-- GoobBar's settings window: a sidebar of panes, as in every Goob app. Each plugin that declares settings gets a
-     pane of its own (the media plugin's is "Now Playing"). -->
+<!-- GoobBar's settings window: General and Music Sources, then a Plugins heading with the list of every plugin and
+     a page per plugin (its status, switches, settings, permissions, place on the bar). -->
 <script>
   import { AppWindow, Sidebar, SidebarItem } from '@goobkit/ui'
   import Settings from '@lucide/svelte/icons/settings'
-  import Music from '@lucide/svelte/icons/disc-3'
   import Blocks from '@lucide/svelte/icons/blocks'
   import AudioLines from '@lucide/svelte/icons/audio-lines'
   import { host } from './bridge.svelte.js'
+  import { nav } from './lib/nav.svelte.js'
+  import { pluginIcon } from './lib/icons.js'
   import General from './panes/General.svelte'
-  import PluginSettings from './panes/PluginSettings.svelte'
   import Plugins from './panes/Plugins.svelte'
+  import Plugin from './panes/Plugin.svelte'
   import Sources from './panes/Sources.svelte'
 
-  let current = $state('general')
-  const withSettings = $derived((host.s?.plugins ?? []).filter((p) => p.settings?.length))
-  const waiting = $derived((host.s?.waiting ?? []).length)
+  const plugins = $derived(host.s?.plugins ?? [])
+  const waiting = $derived(plugins.filter((p) => p.state === 'waiting').length)
+  const shown = $derived(nav.page.startsWith('plugin:') ? plugins.find((p) => `plugin:${p.id}` === nav.page) : null)
+  const go = (page) => () => (nav.page = page)
 </script>
 
-<AppWindow sidebarWidth={200}>
+<AppWindow sidebarWidth={210}>
   {#snippet sidebar()}
     <Sidebar label="Settings">
-      <SidebarItem icon={Settings} label="General" selected={current === 'general'} onclick={() => (current = 'general')} />
-      {#each withSettings as p (p.id)}
-        <SidebarItem icon={Music} label={p.name} selected={current === p.id} onclick={() => (current = p.id)} />
+      <SidebarItem icon={Settings} label="General" selected={nav.page === 'general'} onclick={go('general')} />
+      <SidebarItem icon={AudioLines} label="Music Sources" selected={nav.page === 'sources'} onclick={go('sources')} />
+      <p class="gk-sidebar-heading">Plugins</p>
+      <SidebarItem icon={Blocks} label="All Plugins" badge={waiting} selected={nav.page === 'plugins'} onclick={go('plugins')} />
+      {#each plugins as p (p.id)}
+        <SidebarItem icon={pluginIcon(p)} label={p.name} selected={nav.page === `plugin:${p.id}`} onclick={go(`plugin:${p.id}`)} />
       {/each}
-      <SidebarItem icon={AudioLines} label="Music Sources" selected={current === 'sources'} onclick={() => (current = 'sources')} />
-      <SidebarItem icon={Blocks} label="Plugins" badge={waiting} selected={current === 'plugins'} onclick={() => (current = 'plugins')} />
     </Sidebar>
   {/snippet}
   {#if host.s}
-    {#if current === 'general'}<General />
-    {:else if current === 'sources'}<Sources />
-    {:else if current === 'plugins'}<Plugins />
-    {:else}
-      {@const p = withSettings.find((x) => x.id === current)}
-      {#if p}<PluginSettings plugin={p} />{:else}<General />{/if}
+    {#if nav.page === 'sources'}<Sources />
+    {:else if nav.page === 'plugins'}<Plugins />
+    {:else if nav.page.startsWith('plugin:')}
+      {#if shown}<Plugin plugin={shown} />{:else}<Plugins />{/if}
+    {:else}<General />
     {/if}
   {/if}
 </AppWindow>

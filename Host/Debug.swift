@@ -98,6 +98,15 @@ enum DebugHooks {
             DispatchQueue.main.asyncAfter(deadline: .now() + hold + move + 0.02) { v.ended(cancelled: false) }
             write("ok")
         case "settings": SettingsWindow.shared.show(); write("ok")
+        case "addplugin":
+            // what "Add Plugin…" and a drop do with the chosen bundle (the file chooser itself needs a pointer)
+            guard w.count >= 2 else { write("addplugin <path>"); return }
+            PluginInstaller.add(URL(fileURLWithPath: w.dropFirst().joined(separator: " "))) { r in
+                switch r { case .success(let (id, _)): write("added \(id)"); case .failure(let e): write("refused: \(e.text)") }
+            }
+        case "removeplugin":
+            guard w.count >= 2 else { write("removeplugin <id>"); return }
+            write(PluginInstaller.remove(w[1]) ? "removed" : "refused")
         case "pagetheme": write(String(data: (try? JSONSerialization.data(withJSONObject: ThemeWatcher.shared.pageState(), options: [.sortedKeys])) ?? Data(), encoding: .utf8) ?? "")
         case "screens":
             // what the display sleeping and waking does, without sleeping it (display sleep locks this Mac)

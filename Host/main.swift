@@ -82,15 +82,29 @@ final class BarView: NSView {
         content.addSubview(r)
     }
 
+    /// The user's order first, then the order they connected in.
+    static func inOrder(_ live: [PluginSession]) -> [PluginSession] {
+        live.sorted { a, b in
+            let ia = cfg.order.firstIndex(of: a.pluginId) ?? Int.max, ib = cfg.order.firstIndex(of: b.pluginId) ?? Int.max
+            return ia != ib ? ia < ib : a.connectedAt < b.connectedAt
+        }
+    }
+    /// The plugins with a place on the bar, left to right.
+    static var placed: [String] { inOrder(PluginHost.shared.sessions.filter { $0.greeted && $0.region != nil }).map(\.pluginId) }
+    /// Moves a plugin one place left (-1) or right (+1) among those on the bar; the whole order is stored.
+    func move(_ id: String, by d: Int) {
+        var ids = Self.placed
+        guard let i = ids.firstIndex(of: id), ids.indices.contains(i + d) else { return }
+        ids.swapAt(i, i + d)
+        ConfigStore.shared.c.order = ids + cfg.order.filter { !ids.contains($0) }
+        layoutRegions()
+    }
+
     /// Shares the width among the plugins (docs/plugin-protocol.md, "How the width is shared").
     func layoutRegions() {
         regions.removeAll { $0.superview == nil }
         let live = PluginHost.shared.sessions.filter { $0.greeted && ($0.region != nil || $0 === Takeover.shared.holder) }
-        // the user's order first, then the order they connected in
-        let ordered = live.sorted { a, b in
-            let ia = cfg.order.firstIndex(of: a.pluginId) ?? Int.max, ib = cfg.order.firstIndex(of: b.pluginId) ?? Int.max
-            return ia != ib ? ia < ib : a.connectedAt < b.connectedAt
-        }
+        let ordered = Self.inOrder(live)
         let avail = barSize.width - 2 * Self.edge
         // a takeover: its plugin alone, across the whole bar but for the host's close button (and, for a
         // third-party plugin, its name) at the left edge; everyone else is told it isn't shown meanwhile
@@ -676,7 +690,8 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
 /// its kind (a switch takes a bool, a choice one of its options); returns whether it was stored.
 @discardableResult
 func setPluginSetting(_ id: String, _ key: String, _ value: SettingValue) -> Bool {
-    guard let decl = PluginHost.shared.sessions.first(where: { $0.greeted && $0.pluginId == id })?.settings.first(where: { $0.str("key") == key }) else { return false }
+    let declared = PluginHost.shared.sessions.first(where: { $0.greeted && $0.pluginId == id })?.settings ?? PluginHost.shared.declaredSettings[id]
+    guard let decl = declared?.first(where: { $0.str("key") == key }) else { return false }
     switch (decl.str("kind"), value) {
     case ("switch", .bool): break
     case ("choice", .string(let v)) where decl.objs("options").contains(where: { $0.str("value") == v }): break

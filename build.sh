@@ -90,8 +90,14 @@ if [[ $TOOLS == 1 ]]; then
   codesign --force --options runtime --identifier dev.goob.bar.visualizer -s "$SIGN" "$OUT/GoobProbeFirstParty" >/dev/null
   # and as a media source consumer (the host's identifier, with the App Group), for the test source's checks
   codesign --force --options runtime --identifier dev.goob.bar -s "$SIGN" $ENT "$OUT/GoobProbeConsumer" >/dev/null
+  # and as a plugin bundle from another developer (ad hoc), for "Add Plugin…" and Remove
+  PB="$OUT/Probe.goobplugin"; rm -rf "$PB"; mkdir -p "$PB/Contents/MacOS"
+  cp "$OUT/GoobProbe.new" "$PB/Contents/MacOS/GoobProbe"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string dev.goob.probe" -c "Add :CFBundleName string Probe" \
+    -c "Add :CFBundleExecutable string GoobProbe" -c "Add :CFBundlePackageType string BNDL" "$PB/Contents/Info.plist" >/dev/null
+  codesign --force --identifier dev.goob.probe -s - "$PB" >/dev/null
   mv -f "$OUT/GoobProbe.new" "$OUT/GoobProbe"
   mv -f "$OUT/GoobTestSource.new" "$OUT/GoobTestSource"
 fi
 rm -rf "$APP"; mv "$NEW" "$APP"
-echo "built: $APP$([[ $TOOLS == 1 ]] && echo ", $OUT/GoobTestSource, $OUT/GoobProbe, $OUT/GoobProbeFirstParty, $OUT/GoobProbeConsumer")"
+echo "built: $APP$([[ $TOOLS == 1 ]] && echo ", $OUT/GoobTestSource, $OUT/GoobProbe, $OUT/GoobProbeFirstParty, $OUT/GoobProbeConsumer, $OUT/Probe.goobplugin")"

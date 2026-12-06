@@ -205,13 +205,15 @@ final class PluginSession {
             out.append(o)
         }
         settings = out
+        host?.declaredSettings[pluginId] = out
         reply(m, ["type": "ok"])
         sendSettings()
         host?.changed?()
     }
 
     /// The value of each declared setting: the user's, when it is still a valid one, else the default.
-    var settingValues: JSON {
+    var settingValues: JSON { Self.values(pluginId, settings) }
+    static func values(_ pluginId: String, _ settings: [JSON]) -> JSON {
         var v: JSON = [:]
         let stored = cfg.pluginSettings[pluginId] ?? [:]
         for s in settings {
@@ -471,6 +473,9 @@ final class PluginHost {
     weak var bar: BarView?
     private(set) var sessions: [PluginSession] = []
     private(set) var refused: [String: RefusedPlugin] = [:]
+    /// The settings each plugin declared when it last connected (kept while it isn't running, so its page in
+    /// the settings window still shows them).
+    var declaredSettings: [String: [JSON]] = [:]
     var changed: (() -> Void)?
     private var listener: Int32 = -1
     private var lockFd: Int32 = -1
@@ -719,6 +724,18 @@ final class PluginHost {
         changed?()
     }
 
+    /// Forgets everything about a removed plugin: its approval or denial, grants, settings, place and switch.
+    func forget(_ id: String) {
+        var c = cfg
+        c.approved[id] = nil; c.denied.removeAll { $0 == id }
+        c.grantsOn[id] = nil; c.grantsOff[id] = nil; c.pluginSettings[id] = nil
+        c.pluginsOff.removeAll { $0 == id }
+        if id != "dev.goob.bar.media" { c.order.removeAll { $0 == id } }
+        ConfigStore.shared.c = c
+        refused[id] = nil; declaredSettings[id] = nil
+        changed?()
+    }
+
     /// Turns one grant on or off for a plugin; a connected plugin gets a `grants` event at once.
     func setGrant(_ id: String, _ grant: String, _ on: Bool) {
         guard allGrants.contains(grant), grant != "region" else { return }
@@ -772,9 +789,11 @@ final class Launcher {
         let dirs: [(URL?, Bool)] = [(Bundle.main.builtInPlugInsURL, true), (Self.installedDir, false)]
         for (dir, bundled) in dirs {
             guard let dir, let list = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
-            for u in list where u.pathExtension == "goobplugin" {
-                guard let b = Bundle(url: u), let id = b.bundleIdentifier, let exe = b.executableURL else { continue }
-                out.append(Entry(id: id, name: (b.infoDictionary?["CFBundleName"] as? String) ?? id, exe: exe, bundle: u, bundled: bundled))
+            // links aren't followed, hidden names (a copy being added) are skipped, one entry per id
+            for u in list.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+                where u.pathExtension == "goobplugin" && !u.lastPathComponent.hasPrefix(".") {
+                guard let b = PluginBundle.read(u), !out.contains(where: { $0.id == b.id }) else { continue }
+                out.append(Entry(id: b.id, name: b.name, exe: b.exe, bundle: b.url, bundled: bundled))
             }
         }
         return out
@@ -878,6 +897,9 @@ final class Launcher {
 
     /// "Start Again" after repeated crashes, or switched on again: a fresh start with the count reset.
     func startAgain(_ id: String) { crashes[id] = 0; gaveUp.remove(id); restartAt[id] = nil; startAll(); changed?() }
+
+    /// A removed plugin: its counts and problems go too.
+    func forget(_ id: String) { crashes[id] = nil; gaveUp.remove(id); restartAt[id] = nil; badSignature[id] = nil; excused[id] = nil }
 
     /// On quit: every plugin is told `bye` and sent SIGTERM at once (the host won't be there to follow up).
     func stopAll() {

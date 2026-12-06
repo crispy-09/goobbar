@@ -63,6 +63,11 @@ func runTrust() {
     let p = GoobBarPlugin(id: ProcessInfo.processInfo.environment["GOOBPROBE_ID"] ?? (Trust.own?.identifier ?? "dev.goob.probe"),
                           name: "Probe", version: "1")
     p.region = ["min": 100, "ideal": 160, "max": 160, "priority": 10]
+    // two settings of its own, for the settings window's plugin page
+    p.settings = [["key": "grants", "title": "Show Its Permissions", "kind": "switch", "default": true],
+                  ["key": "symbol", "title": "Symbol", "kind": "choice", "default": "ladybug",
+                   "options": [["value": "ladybug", "title": "Ladybug"], ["value": "star", "title": "Star"]]]]
+    p.onSettings = { v in say("settings: \(v.keys.sorted().map { "\($0)=\(v[$0]!)" }.joined(separator: " "))") }
     if let i = args.firstIndex(of: "--pin"), i + 1 < args.count { GoobBarPlugin.hostTeam = args[i + 1] }   // as a fork would
     say("own signature: identifier \(Trust.own?.identifier ?? "?") team \(Trust.own?.team ?? "none (ad hoc)")")
     say("host requirement: \(GoobBarPlugin.hostRequirement ?? "none: no host is trusted")")

@@ -89,6 +89,8 @@ class ItemView: NSView {
     private var startX: CGFloat?
     private var startTime = Date()
     private var held = false, dragging = false
+    /// When the last `drag` (and raw `moved`) was sent: at most 60 a second go to the plugin.
+    private var lastDragSent = 0.0, lastRawSent = 0.0
     private var holdTimer: Timer?
 
     func send(_ kind: String, dx: CGFloat? = nil) {
@@ -120,14 +122,18 @@ class ItemView: NSView {
     override func touchesMoved(with event: NSEvent) {
         guard let s = startX, let t = event.touches(matching: .moved, in: self).first else { return }
         let x = t.location(in: self).x
-        raw("moved", x)
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastRawSent >= 1.0 / 60 { lastRawSent = now; raw("moved", x) }
         guard !held else { return }
         let dx = x - s
         if !dragging && abs(dx) > 10 {
             dragging = true; holdTimer?.invalidate()
             if gestures.contains("drag") { send("dragBegan"); dragBegan() }
         }
-        if dragging && gestures.contains("drag") { send("drag", dx: dx); dragMoved(dx) }
+        if dragging && gestures.contains("drag") {
+            dragMoved(dx)                                        // the host's own drawing follows every move
+            if now - lastDragSent >= 1.0 / 60 { lastDragSent = now; send("drag", dx: dx) }   // the plugin: 60 a second
+        }
     }
     override func touchesEnded(with event: NSEvent) {
         holdTimer?.invalidate()
@@ -534,7 +540,11 @@ final class GroupItem: ItemView {
     override var hasRunningClock: Bool { children.views.contains { $0.hasRunningClock } }
     override func tick() { children.views.forEach { $0.tick() } }
     override func fitWidth() -> CGFloat { children.fitWidth(gapDefault: 0) + 4 }
-    override func place() { children.layoutRow(in: bounds.insetBy(dx: 2, dy: 0), gapDefault: 0) }
+    override func place() {
+        // narrower than its inset (a zero-width group): an empty rect, not `CGRect.null`
+        let r = bounds.width > 4 ? bounds.insetBy(dx: 2, dy: 0) : NSRect(x: bounds.minX, y: bounds.minY, width: 0, height: bounds.height)
+        children.layoutRow(in: r, gapDefault: 0)
+    }
 }
 
 // MARK: - A row of items, matched by id
@@ -613,6 +623,7 @@ final class ItemList {
 
     /// Frames for the row, left to right: fixed widths, then fitting ones, then flexible ones share the rest.
     func layoutRow(in r: NSRect, gapDefault: CGFloat) {
+        let r = r.isNull || !r.width.isFinite || r.width < 0 ? NSRect(x: 0, y: 0, width: 0, height: r.isNull ? 0 : max(0, r.height)) : r
         let ls = lines
         let row = views.filter { v in !v.isHidden && !ls.contains(where: { $0 === v }) }
         var widths: [CGFloat] = []

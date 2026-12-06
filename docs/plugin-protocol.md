@@ -16,7 +16,9 @@ GoobBar listens on a Unix socket only this user can reach. A plugin connects (or
 | **Installed** | The host, at launch | A third-party plugin in `~/Library/Application Support/GoobBar/Plugins/` |
 | **Attached** | Itself | An app that is running anyway (GoobLink) connects when it likes |
 
-A bundled or installed plugin is a folder named `<name>.goobplugin` laid out like an app bundle: `Contents/Info.plist` with `CFBundleIdentifier` (the plugin id), `CFBundleName` and `CFBundleExecutable`, and the program in `Contents/MacOS/`. The host starts it with the environment variable `GOOBBAR_SOCKET` set to the socket path, and restarts it after it exits unexpectedly: after 1 s, 5 s, 30 s, then not again until the user switches it off and on. A plugin the user has switched off is not started. Attached plugins find the socket at the path below.
+A bundled or installed plugin is a folder named `<name>.goobplugin` laid out like an app bundle: `Contents/Info.plist` with `CFBundleIdentifier` (the plugin id), `CFBundleName` and `CFBundleExecutable`, and the program in `Contents/MacOS/`. The host starts it with the environment variable `GOOBBAR_SOCKET` set to the socket path. A plugin the user has switched off is not started; an installed third-party plugin isn't started until the user approves it (it is listed for approval from its bundle's signature, see "Trust"). Attached plugins find the socket at the path below.
+
+**Restarts.** A plugin the host started that exits on its own (crash, kill, or dropped for not answering or for flooding) is started again after 1 s, 3 s, 10 s, then 30 s. A plugin that had run for at least 60 s before it exited starts that count afresh, so occasional crashes are always recovered. After the fifth exit in a row without a healthy minute between, it is left stopped; the menu shows "Stopped after 5 crashes in a row" with **Start Again**, which resets the count (so does switching it off and on). The menu shows each plugin's status: Running, Starting…, Restarting in N s (exited N times in a row), Stopped after 5 crashes in a row, Off, or Waiting for you to allow it. The host doesn't start a plugin whose id is already connected (an attached copy holds it).
 
 The host stops a plugin it started by closing the connection, then `SIGTERM` after 2 s, then `SIGKILL` after 2 more.
 
@@ -25,7 +27,9 @@ The host stops a plugin it started by closing the connection, then `SIGTERM` aft
 - Socket: `~/Library/Application Support/GoobBar/plugins.sock`, a Unix stream socket, mode `0600`, in a folder of mode `0700`. (Not the media sources' App Group folder: a plugin from another developer can't hold the Goob team's App Group entitlement, and every plugin can reach Application Support.)
 - Messages are UTF-8 JSON, one object per line, at most 1 MiB per line, exactly as in the media source contract: every message has a `type`; a **request** has an `id` and gets a **reply** with `re`; anything else is an **event**. Broken input is handled as there (a line over 1 MiB or that isn't a JSON object with `type` closes the connection; a bad field gets `invalid` if the message has an `id`).
 - Errors use the contract's shape and codes: `{"type": "error", "re": 4, "code": "denied", "message": "…"}` with `unsupported`, `invalid`, `notFound`, `stale`, `denied`, `busy`, `protocol`, `internal`.
-- The host answers every request within 5 s. It pings a plugin it hasn't heard from for 15 s, and drops one that doesn't answer within 5 s (a bundled or installed one is then stopped, with `SIGKILL` if `SIGTERM` doesn't do it, and started again), or that falls more than 256 messages behind on what the host sends it. A plugin therefore answers `ping` with `ok` (the Swift SDK does). Measured: a frozen plugin is replaced about 30 s after it froze.
+- The host answers every request within 5 s, except `topicRequest`, which waits for the media source and is answered within the contract's time for that request plus 1 s (6 s; 11 s for `getArtwork`; 16 s for `playItems`). It pings a plugin it hasn't heard from for 15 s, and drops one that doesn't answer within 5 s (a bundled or installed one is then stopped, with `SIGKILL` if `SIGTERM` doesn't do it, and started again), or that falls more than 256 messages behind on what the host sends it. A plugin therefore answers `ping` with `ok` (the Swift SDK does). Measured: a frozen plugin is replaced about 30 s after it froze.
+- **Rate.** A plugin may send 240 messages a second sustained, 480 at once, and 4 MiB a second (8 MiB at once). Lines over that are **dropped unread** on the host's reading thread (a request among them gets no reply), so a flood costs the host almost nothing and never reaches its main thread. A plugin that keeps going over (drops with no drop-free second between them) for **2 s is disconnected**; one the host started is then restarted as above. Measured: a plugin writing as fast as it could sent 2.66 million `update`s in 2 s; all but about 980 were dropped, it was disconnected at 2 s, the host's main thread kept answering within 13–15 ms, the media plugin kept drawing, and the host was back to 0.7 % CPU at once.
+- **One host.** The running host holds a lock on `plugins.lock` next to the socket for as long as it runs (the system releases it when the process ends, crash included). A second copy that can't take the lock quits; one that can removes whatever socket file was left and listens. A host that crashed leaves `plugins.sock` behind; the next start replaces it (tried: a host killed by SIGTRAP, then started again).
 - Files are passed with `SCM_RIGHTS` on the fast path only (below).
 
 ## Trust
@@ -33,29 +37,36 @@ The host stops a plugin it started by closing the connection, then `SIGTERM` aft
 Run on every connection by both sides, before a message is read.
 
 1. **Same user.** `getpeereid` on the socket; anything else is closed.
-2. **Signature.** As in GoobLink's private channel (`PrivateChannel.swift`) and the media source contract: each side reads its own Team ID from its own signature, gets the peer's audit token (`LOCAL_PEERTOKEN`), and checks the peer's running code against `anchor apple generic and identifier "<id>" and certificate leaf[subject.OU] = "<own Team ID>"` for each identifier on its allowlist. The host's allowlist holds the first-party plugins (`dev.goob.bar.media`, the visualiser, GoobLink's `dev.gooblink.mac`). A plugin checks that the host is `dev.goob.bar` of the same team. **A host without a Team ID of its own (an ad hoc build) admits no plugins at all.**
-3. **The user's switch.** Every plugin has an on/off switch in GoobBar's settings. A plugin that is off isn't started, and an attached one that connects is closed after `welcome` is refused (`denied`).
+2. **The host checks the plugin.** As in GoobLink's private channel (`PrivateChannel.swift`) and the media source contract: the host reads its own Team ID from its own signature, gets the peer's audit token (`LOCAL_PEERTOKEN`), and checks the peer's running code against `anchor apple generic and identifier "<id>" and certificate leaf[subject.OU] = "<own Team ID>"` for each first-party plugin (`dev.goob.bar.media`, the visualiser `dev.goob.bar.visualizer`, GoobLink's `dev.gooblink.mac`), then against the designated requirement of each third-party plugin the user approved. **A host without a Team ID of its own (an ad hoc build) admits no plugins at all.**
+3. **The plugin checks the host** against a requirement **pinned in the SDK**, not against the plugin's own team: `anchor apple generic and identifier "dev.goob.bar" and certificate leaf[subject.OU] = "<GoobBar's Team ID>"`. So the check is the same for a first-party plugin, a plugin of another developer and an ad hoc build. In the Swift SDK the Team ID comes from `GoobBarPin.swift` (`let goobBarHostTeam: String? = "…"`), which `build.sh` writes from the identity it signs the host with and which is compiled into every SDK plugin; the published SDK carries the Goob team's Team ID there. A fork of GoobBar sets `GoobBarPlugin.hostTeam`, or `hostRequirementOverride` for a host with another identifier, before `start()`. With no pin the SDK trusts no host and never connects. A plugin in another language does the same check with its platform's code-signing calls (`SecCodeCopyGuestWithAttributes` on the audit token, then `SecCodeCheckValidity` with the requirement).
+4. **The user's switch.** Every plugin has an on/off switch. A plugin that is off isn't started, and one that connects gets `denied` ("Switched off in GoobBar's settings") and is closed.
 
 ### Third-party plugins
 
-A plugin signed by another developer, or not signed by one, fails check 2. Instead of closing at once the host:
+A plugin signed by another developer, or ad hoc, fails check 2's first-party list. Unless the user has approved it, the host:
 
-1. Reads what the signature says (identifier, developer name and Team ID from the certificate, or "not signed by a developer") and its designated requirement (`SecCodeCopyDesignatedRequirement`), answers `hello` with `{"type": "error", "code": "denied", "message": "Waiting for you to allow this plugin in GoobBar's settings"}`, and closes.
-2. Lists it in settings under "Other plugins", with what the signature says, and a switch.
-3. When the user turns the switch on, records the designated requirement (for a developer-signed plugin, "this identifier, this team", so updates keep working; for an ad hoc build, the code hash, so every rebuild needs approving again) and starts it (installed) or accepts it next time (attached). Turning the switch off removes the record and disconnects it.
+1. Reads what its signature says (identifier, developer name and Team ID from the certificate, or "not signed by a developer") and its designated requirement (`SecCodeCopyDesignatedRequirement`), answers `hello` with `{"type": "error", "re": 1, "code": "denied", "message": "Waiting for you to allow this plugin in GoobBar's settings"}` and closes. That is all an unapproved plugin ever sees: no `welcome`, no size, no topics. The Swift SDK reports it through `onRefused(code, message)` and then knocks again every 10 s (every 3 s after any other disconnection); a plugin the host started exits and waits to be started.
+2. Lists it in the menu under **Plugins → Other plugins** ("`<id>` (`<developer>` or "not signed by a developer"), waiting") with **Allow** and **Deny**. An installed plugin (in `Plugins/`) that has never run is listed from its bundle's signature (`SecStaticCodeCreateWithPath`), since it isn't started before approval.
+3. **Allow** records the designated requirement in `config.json` (`approved`: for a developer-signed plugin, "this identifier, this certificate chain", so updates keep working; for an ad hoc build, its code hash, so every rebuild needs approving again) and starts it (installed) or accepts it the next time it connects (attached).
+4. **Deny** keeps it out of the waiting list (`denied` in `config.json`). It then gets `denied` with "You turned this plugin down in GoobBar's settings". The menu lists it as "denied", with **Allow** (when its signature has been seen in this run) and **Forget**, which asks again next time.
+5. **Revoke Approval** (in the plugin's own submenu) removes the recorded requirement and every grant the user gave it, disconnects it, stops it if the host started it, and lists it as waiting again.
 
-**What an approved plugin may do** is a set of **grants**, each its own switch under the plugin in settings and listed in `welcome`:
+A plugin that claims a first-party identifier but isn't signed by the host's team is refused ("Not signed as GoobBar's own plugin") and never listed for approval.
 
-| Grant | Allows | First-party | Third-party, when approved |
-| --- | --- | --- | --- |
-| `region` | Draw in its own region and get its touches | on | on (it is what approving means) |
-| `toast` | Show a short message over the main region | on | off |
-| `takeover` | Take the whole bar for a while (a picker, a list) | on | off |
-| `topic:<name>` | Read a topic | on | off, per topic |
-| `topic:<name>:command` | Send requests along a topic (pause, seek) | on | off, per topic |
-| `surface` | The fast drawing path | on | on |
+**What an approved plugin may do** is a set of **grants**, each a switch in the plugin's submenu under "Allowed to", and listed in `welcome`:
 
-A request without its grant gets `denied`. Nothing a plugin sends is ever run or treated as markup: text is plain text, symbol names are looked up in SF Symbols, images are decoded as images.
+| Grant | Allows | Menu | First-party | Third-party, when approved |
+| --- | --- | --- | --- | --- |
+| `region` | Draw in its own region and get its touches | (always on while connected) | on | on (it is what approving means) |
+| `toast` | Show a short message over the main region | Show messages | on | off |
+| `takeover` | Take the whole bar for a while (a picker, a list) | Take the whole bar | on | off |
+| `topic:<name>` | Read a topic | Read what is playing | on | off, per topic |
+| `topic:<name>:command` | Send requests along a topic (pause, seek) | Control playback | on | off, per topic |
+| `surface` | The fast drawing path | Draw its own pictures | on | on |
+
+A grant turned on beyond a plugin's defaults is kept in `config.json` under `grantsOn`, one turned off under `grantsOff`. When the user changes one while the plugin is connected, the host applies it at once and sends `{"type": "grants", "grants": [...]}` (the Swift SDK calls `onGrants`); a topic the plugin may no longer read is unsubscribed. A request without its grant gets `denied`. Nothing a plugin sends is ever run or treated as markup: text is plain text, symbol names are looked up in SF Symbols, images are decoded as images.
+
+**Tested with the identities available** (one Apple Development certificate; no second team): an ad hoc probe plugin (`Tools/Probe`, identifier `dev.goob.probe`, no Team ID) verified the host through the pinned Team ID and was refused while waiting; denied; allowed (welcome with `region`, `surface`; a toast was `denied`); given `toast` and then `topic:media` (each arrived as a `grants` event; the toast was then `ok`, the subscription brought the test source's messages); had `toast` taken away; revoked (disconnected, waiting again). The same probe installed as `Plugins/Probe.goobplugin` was listed before it had ever run, started by **Allow**, and stopped by **Revoke Approval**. With a wrong pinned Team ID the probe refused the host. A copy signed with the team's certificate under the media plugin's id was refused as a duplicate. **Not tested:** a plugin signed by a different developer's certificate (its designated requirement then names that certificate rather than a code hash), and a host signed with a Developer ID; the menu items themselves were driven through the debug hooks that call the same functions, not clicked.
 
 ## Opening
 
@@ -67,6 +78,8 @@ Plugin:
 ```
 
 `plugin.id` must equal the identifier the signature check matched (for a third-party plugin, its signature's identifier).
+
+**One session per plugin id.** If a plugin with the same id is already connected, the newer connection gets `{"type": "error", "code": "busy", "message": "Another copy of this plugin is already connected"}` and is closed; the one already there keeps its region. (Replacing the older one instead would make a bundled copy and an attached copy throw each other out forever, each restarting.) A copy that froze is dropped by the ping rule within about 20 s, after which a new one is accepted.
 
 Host:
 
@@ -136,24 +149,24 @@ An event that replaces the region's whole content:
 Items are laid out left to right in the region, centred vertically. Every item has:
 
 - `kind` and `id` (unique within the region; how touches and `update` name it);
-- `width`: a number of points, `"fit"` (the default: as wide as its content) or `"flex"` (shares what the fixed and fitting items leave);
-- `gap` (points before it, default 8), `hidden` (default false), `alpha` (0–1);
+- `width`: a number of points (0–1000), `"fit"` (the default: as wide as its content) or `"flex"` (shares what the fixed and fitting items leave);
+- `gap` (points before it, 0–200, default 8), `hidden` (default false), `alpha` (0–1);
 - `gestures`: which touch events the plugin wants for it (see "Touches").
 
 A `render` with the same item ids as before is matched by id, so an unchanged item isn't redrawn and a changed text gets its transition.
 
 ### `update`
 
-Changes some fields of items already there, without sending the rest: `{"type": "update", "items": [{"id": "play", "symbol": "pause.fill"}]}`. Unknown ids are ignored.
+Changes some fields of items already there, without sending the rest: `{"type": "update", "items": [{"id": "play", "symbol": "pause.fill"}]}`. Unknown ids are ignored. The host merges the patch into the region's description and checks the result against the limits below, exactly as for a `render` (so an `update` that gives a group new `items` can't get past them).
 
 ### Item kinds
 
 | Kind | Fields | Notes |
 | --- | --- | --- |
 | `text` | `text` or `runs`; `size` (11–18, default 15); `weight` (`regular`, `medium`, `semibold`, `bold`; default `semibold`); `align` (`left`, `center`); `transition` (`none`, `fade`, `push`) | Truncated with … when too long. `runs` is a list of `{"text", "weight", "alpha", "t"}`: pieces of one line with their own weight and opacity. |
-| `symbol` | `name` (SF Symbol), `size` (default 14), `color` (`#rrggbb`, default white) | The host bakes the colour in (the Touch Bar ignores tint colours). |
-| `image` | `imageId` (from `putImage`), `size` (points, square, at most 30), `corner` | |
-| `button` | `symbol` or `title`; `enabled` (default true); `style` (`plain`, `pill`) | A tap sends `press`. Width defaults to 44. |
+| `symbol` | `name` (SF Symbol), `size` (6–24, default 14), `color` (`#rrggbb`, default white) | The host bakes the colour in (the Touch Bar ignores tint colours). |
+| `image` | `imageId` (from `putImage`), `size` (points, square, 8–30), `corner` (0–15) | |
+| `button` | `symbol` or `title`; `size` of the symbol (6–24, default 15); `enabled` (default true); `style` (`plain`, `pill`) | A tap sends `press`. Width defaults to 44. |
 | `group` | `items`, `style` (`pill`: a rounded frosted capsule, or `none`) | A row inside the row. |
 | `progress` | `style` (`line`: 2 pt along the region's bottom edge, outside the row; `bar`: a slider in the row), `value` (0–1) **or** `clock`; `color`; `seekable` (bar only) | With `seekable`, a drag sends `seek` events with `fraction`. |
 | `time` | `clock`, `show` (`elapsed`, `remaining`) | `1:23` / `-2:01`, monospaced digits. |
@@ -172,8 +185,35 @@ Changes some fields of items already there, without sending the rest: `{"type": 
 
 ### Limits
 
-- `render` and `update`: at most 30 per second per plugin; more are coalesced (the last one wins), not refused.
-- At most 64 items in a region, groups included; text 300 UTF-8 bytes per item (cut, as in the contract).
+The host checks every description where it is parsed (`Host/Limits.swift`), before anything else reads it, so nothing a plugin sends can crash the host, make it draw outside the plugin's region, or take it unbounded time.
+
+| Limit | Value | Over it |
+| --- | --- | --- |
+| Numbers | Finite, each in its field's range (above; clock `position` and `duration` 0–10,000,000 s, `rate` −16–16, `offset` −60–60 s, `positionAt` not after now) | Out of range: clamped. Not finite (the JSON parser reads `-1e400` as −∞): the field is ignored. A clock without a usable `position` is no clock. |
+| Items in a region | 64, **counted across all levels** (a group and everything in it) | Items after the 64th, in reading order, are left out. |
+| Nesting | 3 levels: the region's row, a group in it, a group in that | A group on the third level is drawn empty. (Past about 512 levels of JSON the parser refuses the line, which closes the connection.) |
+| Text | 300 UTF-8 bytes per item: `text`, or all of an item's `runs` together | Cut at a character boundary; control characters become spaces. |
+| Runs | 200 in a region, all items together | Runs after the 200th are left out. |
+| Strings | ids 64 bytes, symbol names 64, button titles 100, `imageId` 200 | Cut. |
+| Fields | Only the fields in this document are kept | Others are dropped, so they cost nothing later. |
+| `render` and `update` | Shown at most 30 times a second per plugin | Coalesced: the description is updated with each message, and what is shown follows at most every 1/30 s. |
+| Messages | 240 a second sustained, 480 at once, 4 MiB a second | Dropped unread; disconnected after 2 s over (see "Transport"). |
+| `topicRequest` waiting | 16 per plugin | `busy`. |
+| Images | 512 KB each, 16 MB per plugin | `invalid`; least recently used dropped beyond 16 MB. |
+
+Each region and each group clips what it holds to its own bounds, so even a description that passes these limits can't draw over another plugin.
+
+Measured in the preview window with `Tools/Probe` beside the media plugin (main-thread latency is the time from `SIGHUP` until the host's main thread writes a stamp, `pkill` included; about 12 ms when idle):
+
+| Hostile input | Before (reported by review) | Now |
+| --- | --- | --- |
+| A `time` clock at 1e300 | Host killed (SIGTRAP); reproduced | Drawn as `166666:40` (the 10,000,000 s cap); host fine |
+| 64 groups × 64 items | Main thread frozen 16.6 s | 64 items drawn; latency 12–15 ms; host 0.7 % CPU |
+| One 900 KB text | Accepted whole | Cut to 300 bytes; latency 12–17 ms |
+| 20,000 timed runs on a moving clock | Host at 83 % CPU | 200 runs; host 6.6 % CPU while every run lit in turn (each 0.05 s apart, the worst case); latency 13–18 ms |
+| Groups nested 200 deep | Not tried | 3 levels drawn; latency 15–16 ms |
+| Flood of `update`s | ~39 % CPU, memory grew and stayed | Disconnected after 2 s; host memory 15–18 MB throughout |
+| Giant symbol, negative gap and width | Drew over the media plugin (`docs/screenshots/before-overdraw.png`) | Stays in its 120 pt region (`after-overdraw.png`) |
 
 ## Touches
 
@@ -190,7 +230,7 @@ Touch Bar touches carry only horizontal movement, so every touch event has x onl
 
 Buttons send `{"type": "press", "item": "play"}` on a tap; a `seekable` progress bar sends `{"type": "seek", "item": "scrub", "fraction": 0.42, "phase": "moved" | "ended" | "cancelled"}`.
 
-All plugins get the same thresholds, which are LyricsBar's. Touch feedback that has to follow the finger exactly (the lyric following a swipe) is drawn by the host: a text item with `gestures: ["drag"]` moves with the finger while dragging and glides back to its place when released; new text the plugin sends meanwhile arrives with its transition.
+All plugins get the same thresholds, which are LyricsBar's. Touch feedback that has to follow the finger exactly (the lyric following a swipe) is drawn by the host: a text item with `gestures: ["drag"]` moves with the finger while dragging and glides back to its place when released; new text the plugin sends meanwhile arrives with its transition. It moves by its layer's transform with implicit actions off, never by its frame, because a frame change on every touch makes the Touch Bar measure the whole bar again (`docs/seam.md`).
 
 ## The fast path
 
@@ -219,7 +259,13 @@ Reply `ok` (or `denied` for a topic without its grant), then at once the current
 
 ### The `media` topic
 
-The publishers of `media` are **media sources**, exactly as GoobKit's contract defines them. **The host is the contract's consumer**, with the identifier `dev.goob.bar`: it finds sources in the runtime folder, runs the contract's trust checks, says hello, subscribes to `state`, `queue` and `lyrics` (as far as each source's capabilities go), reconnects with the contract's back-off, and shows only sources the user has switched on. It then passes everything along unchanged inside an envelope:
+The publishers of `media` are **media sources**, exactly as GoobKit's contract defines them. **The host is the contract's consumer**, with the identifier `dev.goob.bar`: it finds sources in the runtime folder, runs the contract's trust checks, says hello, subscribes to `state`, `queue` and `lyrics` (as far as each source's capabilities go), reconnects with the contract's back-off, and shows only sources the user has switched on. Besides that it:
+
+- **checks the source's name for itself:** `welcome.source.id` must equal the `id` in the source's descriptor file (the user's switch is keyed by that id). A source that calls itself something else is disconnected, and the menu shows "Calls itself `<x>`, not `<id>`".
+- **cleans what sources send** where it arrives (`SourceCleaner` in `Host/Limits.swift`): the contract's length caps (ids 128 bytes; `title`, `artist`, `album`, `albumArtist` and a lyric line's `text` 300; `credit` 100; a line's `words` cut to still add up to the cut line), at most 1000 lyric lines and 200 queue items, numbers that aren't finite taken out (they can't be passed on as JSON), and positions, durations, `rate`, `outputLatency` and `volume` clamped to sane ranges. The contract says a receiver cuts over-long text; it isn't treated as an error. Tried with the test source's `--hostile` flag (a 30 KB title, a 3 KB lyric line, numbers at 1e300): the host and the media plugin carried on, and a subscribed plugin received a 300-byte title, a 300-byte line whose words still added up, and a 100-byte credit.
+- **asks for the state when it may be stale:** after the Mac wakes (`didWakeNotification`), after the system clock is changed (`NSSystemClockDidChange`), or when its own check every 2 s finds the wall clock and the monotonic clock more than 2 s apart (a jump, or a sleep the notification missed), it sends each source `getState` once and treats the reply like a `state` event. Tried through the `clockjump` debug hook (the test source logged the request); a real wake and a real clock change weren't tried.
+
+It then passes the messages along inside an envelope:
 
 ```json
 {"type": "publishers", "topic": "media", "publishers": [
@@ -230,7 +276,7 @@ The publishers of `media` are **media sources**, exactly as GoobKit's contract d
  "msg": {"type": "state", "playback": "playing", "track": {…}, "position": 83.2, "positionAt": 1764712345123, …}}
 ```
 
-A plugin with `topic:media:command` sends a contract request to one source and gets the contract's reply back:
+A plugin with `topic:media:command` sends a contract request to one source and gets the contract's reply back (numbers that aren't finite are taken out of the request first):
 
 ```json
 {"type": "topicRequest", "id": 12, "topic": "media", "to": "dev.goob.music", "msg": {"type": "seek", "position": 30}}

@@ -427,6 +427,15 @@ hook tap media line > /dev/null; sleep 2.7; kept=$(line); hook tap media line > 
 expect "[[ \$kept != *'   '* || \$playing == *'   '* ]]" "a stored choice of The Line is kept (\"$kept\")"
 hook set media paused title > /dev/null
 
+print "== 18: the strip never dims the display to black"
+hook brightdry on > /dev/null
+hook strip tap brightness > /dev/null; sleep 0.2; hook strip set 0 > /dev/null
+expect "hook dump | grep -q ' brightness=0.05 '" "the slider at its left end sets 5 %, not 0"
+hook strip tap close > /dev/null; sleep 0.2
+hook strip slide brightness -1 > /dev/null
+expect "hook dump | grep -q ' brightness=0.05 '" "a finger slid all the way down stops at 5 % too"
+hook brightdry off > /dev/null
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

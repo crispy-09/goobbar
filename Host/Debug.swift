@@ -27,6 +27,8 @@
 //   key return|escape|delete|left|right|selectall|optreturn|cmdq|cmdcomma|cmdw   one such key press
 //   askleave                     the user going to another app while a reply is typed (Finder is brought forward)
 //   front                        the bundle id of the app in front
+//   brightdry on|off             the strip's brightness is kept by the host instead of set on the display (the
+//                                dump's brightness= is then that value)
 //   bar hide|show                the strip's Regular Touch Bar button (the bar handed back), and Show on the Touch Bar
 //   answer [text]                answers the open question with text outright (none: cancels it)
 //   takeoverclose                ✕ on the bar during a takeover (as the user would)
@@ -172,6 +174,8 @@ enum DebugHooks {
             let c = NSWorkspace.OpenConfiguration(); c.activates = true
             NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"), configuration: c) { _, _ in }
             write("ok")
+        case "brightdry":
+            Sys.debugDry = w.count > 1 && w[1] == "on"; Sys.debugSent = nil; write("ok")
         case "front": write(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none")
         case "bar":
             // what the strip's Regular Touch Bar button and the menu's Show on the Touch Bar do

@@ -308,7 +308,7 @@ final class SystemStrip: NSView {
         arm { [weak self] in self?.closePanel() }
         switch panel {
         case .volume: Sys.muted.toggle()
-        case .brightness: Sys.brightness = 0.05
+        case .brightness: Sys.brightness = Sys.minBrightness
         case .keyboard: KeyboardLight.level = 0
         case .none: break
         }
@@ -324,7 +324,7 @@ final class SystemStrip: NSView {
             own["volume"]?.set(Sys.volumeSymbol)
             name = "Volume"
         case .keyboard: KeyboardLight.level = max(0, min(1, KeyboardLight.level + d)); name = "Keyboard"
-        case .brightness: Sys.brightness = max(0, min(1, Sys.brightness + d)); name = "Brightness"
+        case .brightness: Sys.brightness = max(Sys.minBrightness, min(1, Sys.brightness + d)); name = "Brightness"
         case .none: return
         }
         bar?.toast("\(name)  \(Int((level(p) * 100).rounded()))%", symbol: nil, seconds: 1.2)

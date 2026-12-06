@@ -12,18 +12,32 @@ enum Sys {
     private typealias GetB = @convention(c) (UInt32, UnsafeMutablePointer<Float>) -> Int32
     private typealias SetB = @convention(c) (UInt32, Float) -> Int32
 
+    /// The dimmest the strip sets the display: at 0 the built-in display goes black, and with it the way back up.
+    static let minBrightness: Float = 0.05
     static var brightness: Float {
         get {
+            #if GOOB_DEBUG_HOOKS
+            if debugDry { return debugSent ?? 0.5 }
+            #endif
             var b: Float = 0.5
             if let f = dlsym(ds, "DisplayServicesGetBrightness") { _ = unsafeBitCast(f, to: GetB.self)(CGMainDisplayID(), &b) }
             return b
         }
         set {
+            let v = max(minBrightness, min(1, newValue.isFinite ? newValue : 1))
+            #if GOOB_DEBUG_HOOKS
+            if debugDry { debugSent = v; return }
+            #endif
             if let f = dlsym(ds, "DisplayServicesSetBrightness") {
-                _ = unsafeBitCast(f, to: SetB.self)(CGMainDisplayID(), max(0, min(1, newValue)))
+                _ = unsafeBitCast(f, to: SetB.self)(CGMainDisplayID(), v)
             }
         }
     }
+    #if GOOB_DEBUG_HOOKS
+    /// `brightdry on`: what the strip would set the display to is kept here instead of being set (the checks).
+    static var debugDry = false
+    static var debugSent: Float?
+    #endif
 
     private static var outputDevice: AudioObjectID {
         var id = AudioObjectID(0), size = UInt32(MemoryLayout<AudioObjectID>.size)

@@ -199,8 +199,8 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
     var yieldToLyricsBar = true
     var presented = false
     var trayAdded = false
-    /// Development only (GOOBBAR_PREVIEW=1): the bar in a window on screen instead of on the Touch Bar, to check
-    /// drawing without taking the Touch Bar. Touches can't reach it; use the debug hooks.
+    /// GOOBBAR_PREVIEW=1 (in every build, a supported way to run without the Touch Bar): the bar in a window on
+    /// screen instead of on the Touch Bar, which is never touched. Touches can't reach it; use the debug hooks.
     var previewWindow: NSWindow?
 
     var lyricsBarRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: lyricsBarId).isEmpty }
@@ -398,13 +398,19 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
             plugins.addItem(.separator())
             plugins.addItem(withTitle: "Other plugins", action: nil, keyEquivalent: "").isEnabled = false
             for r in waiting {
-                let who = r.developer ?? (r.team == nil ? "not signed by a developer" : "team \(r.team!)")
+                // headed by who signed it (from the certificate), not by what the plugin calls itself
                 let sub = NSMenu()
-                let allow = sub.addItem(withTitle: "Allow", action: #selector(approvePlugin(_:)), keyEquivalent: "")
+                sub.addItem(withTitle: "Signed as \(r.identifier)", action: nil, keyEquivalent: "").isEnabled = false
+                let replaces = cfg.approved[r.identifier] != nil && cfg.approved[r.identifier] != r.requirement
+                if replaces {
+                    sub.addItem(withTitle: "A different program was allowed under this name before", action: nil, keyEquivalent: "").isEnabled = false
+                }
+                let allow = sub.addItem(withTitle: replaces ? "Allow Instead (replaces that approval and its permissions)" : "Allow",
+                                        action: #selector(approvePlugin(_:)), keyEquivalent: "")
                 allow.target = self; allow.representedObject = r.identifier; allow.isEnabled = r.requirement != nil
                 let deny = sub.addItem(withTitle: "Deny", action: #selector(denyPlugin(_:)), keyEquivalent: "")
                 deny.target = self; deny.representedObject = r.identifier
-                plugins.addItem(withTitle: "\(r.identifier) (\(who)), waiting", action: nil, keyEquivalent: "").submenu = sub
+                plugins.addItem(withTitle: "\(r.signer): waiting", action: nil, keyEquivalent: "").submenu = sub
             }
             for id in cfg.denied.sorted() {
                 let sub = NSMenu()
@@ -430,7 +436,8 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
             i.state = cfg.sourceOn(id) ? .on : .off
             if cfg.sourceOn(id) && !(link?.welcomed ?? false) { i.state = .mixed }
         }
-        if found.isEmpty { sources.addItem(withTitle: "None found", action: nil, keyEquivalent: "").isEnabled = false }
+        if let p = MediaBridge.shared.folderProblem { sources.addItem(withTitle: p, action: nil, keyEquivalent: "").isEnabled = false }
+        else if found.isEmpty { sources.addItem(withTitle: "None found", action: nil, keyEquivalent: "").isEnabled = false }
         m.addItem(withTitle: "Music Sources", action: nil, keyEquivalent: "").submenu = sources
 
         let bgMenu = NSMenu()

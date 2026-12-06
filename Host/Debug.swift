@@ -114,6 +114,9 @@ enum DebugHooks {
         }
         for e in Launcher.shared.available() { s += "launcher \(e.id): \(Launcher.shared.statusText(e.id))\n" }
         s += "problems=\(MediaBridge.shared.problems) refused=\(PluginHost.shared.refused.keys.sorted()) approved=\(cfg.approved.keys.sorted()) denied=\(cfg.denied)\n"
+        s += "folderProblem=\(MediaBridge.shared.folderProblem ?? "none") closedAtAccept=\(PluginHost.shared.closedAtAccept) sessions=\(PluginHost.shared.sessions.count)\n"
+        for r in PluginHost.shared.waiting { s += "waiting \(r.signer): \(r.identifier)\(r.installed ? " (installed)" : "")\n" }
+        for id in cfg.approved.keys.sorted() { s += "grants \(id)=\(grantsFor(id).sorted())\n" }
         return s
     }
 }

@@ -568,13 +568,15 @@ final class SurfaceItem: ItemView {
     /// Two IOSurfaces taken in turn: a frame is copied into the one not on screen and handed to the layer as is,
     /// so Core Animation neither converts nor copies it again (a CGImage was colour-converted on every commit:
     /// about 6 % of a core at 30 frames a second for the whole bar).
+    /// Used only on the frame copy queue (`fill`); `present` and `blank` run on the main thread.
     private var shown: [IOSurface] = []
     private var next = 0
-    func show(_ src: UnsafeRawPointer, width: Int, height: Int, stride: Int) {
+    /// Copies a frame into the IOSurface not on screen and returns it. Runs on the frame copy queue.
+    func fill(_ src: UnsafeRawPointer, width: Int, height: Int, stride: Int) -> IOSurface? {
         if shown.first.map({ $0.width != width || $0.height != height }) ?? true {
             let props: [IOSurfacePropertyKey: Any] = [.width: width, .height: height, .bytesPerElement: 4, .pixelFormat: 0x42475241 /* 'BGRA' */]
             shown = (0..<2).compactMap { _ in IOSurface(properties: props) }
-            guard shown.count == 2 else { shown = []; return }
+            guard shown.count == 2 else { shown = []; return nil }
         }
         let s = shown[next]; next ^= 1
         s.lock(options: [], seed: nil)
@@ -582,10 +584,14 @@ final class SurfaceItem: ItemView {
         if ds == stride { memcpy(dst, src, stride * height) }
         else { for y in 0..<height { memcpy(dst + y * ds, src + y * stride, min(ds, stride)) } }
         s.unlock(options: [], seed: nil)
+        return s
+    }
+    func present(_ s: IOSurface) {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         layer?.contents = s
         CATransaction.commit()
     }
+    func blank() { layer?.contents = nil }
     override func fitWidth() -> CGFloat { CGFloat(spec.num("pixelWidth", in: 0...4000) ?? 0) / 2 }
 }
 

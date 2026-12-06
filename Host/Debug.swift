@@ -18,8 +18,11 @@
 //   set <plugin> <key> <value>   what a plugin setting's item in the menu does (true/false for a switch)
 //   theme                        the suite theme as read, to debug.out
 //   settings                     opens the settings window
-//   screens sleep|wake           runs what the display going to sleep and waking runs
+//   screens sleep|wake|lock|unlock  runs what the display sleeping and waking, or the screen locking and
+//                                unlocking, runs (lock: the host then believes the screen is locked until unlock)
+//   askopen | askdismiss         Reply or ✕ on a question shown on the bar
 //   answer [text]                answers the open `ask` panel with text (none: cancels it)
+//   takeoverclose                ✕ on the bar during a takeover (as the user would)
 //   settingsjs <script>          runs a line of script in the settings page, its result to debug.out
 //   touch <plugin> <item> <x1> <x2> <holdMs> <moveMs>
 //                                a finger on a strip: down at x1, still for holdMs, then to x2 over moveMs, and up
@@ -95,10 +98,20 @@ enum DebugHooks {
             DispatchQueue.main.asyncAfter(deadline: .now() + hold + move + 0.02) { v.ended(cancelled: false) }
             write("ok")
         case "settings": SettingsWindow.shared.show(); write("ok")
+        case "pagetheme": write(String(data: (try? JSONSerialization.data(withJSONObject: ThemeWatcher.shared.pageState(), options: [.sortedKeys])) ?? Data(), encoding: .utf8) ?? "")
         case "screens":
             // what the display sleeping and waking does, without sleeping it (display sleep locks this Mac)
-            let app = NSApp.delegate as? App; if w.count > 1, w[1] == "sleep" { app?.screensSlept() } else { app?.screensWoke("debug") }
+            let app = NSApp.delegate as? App
+            switch w.count > 1 ? w[1] : "" {
+            case "sleep": app?.screensSlept()
+            case "lock": App.debugLocked = true; app?.screenLocked()
+            case "unlock": App.debugLocked = false; app?.screenUnlocked(); App.debugLocked = nil
+            default: app?.screensWoke("debug")
+            }
             write("ok")
+        case "askopen": AskPanel.shared.debugOpen(); write("ok")
+        case "askdismiss": AskPanel.shared.dismiss(); write("ok")
+        case "takeoverclose": Takeover.shared.closeByUser(); write("ok")
         case "answer": AskPanel.shared.debugAnswer(w.count > 1 ? w.dropFirst().joined(separator: " ") : nil); write("ok")
         case "settingsjs":
             // runs a line of script in the settings page (to click its controls without a pointer)
@@ -122,8 +135,8 @@ enum DebugHooks {
         case "set":
             guard w.count >= 4 else { write("set <plugin> <key> <value>"); return }
             let id = w[1] == "media" ? "dev.goob.bar.media" : w[1]
-            setPluginSetting(id, w[2], w[3] == "true" ? .bool(true) : w[3] == "false" ? .bool(false) : .string(w[3])); write("ok")
-        case "theme": ThemeWatcher.shared.check(); write("\(ThemeWatcher.shared.current.json)")
+            write(setPluginSetting(id, w[2], w[3] == "true" ? .bool(true) : w[3] == "false" ? .bool(false) : .string(w[3])) ? "ok" : "refused")
+        case "theme": ThemeWatcher.shared.checkNow(); write("\(ThemeWatcher.shared.current.json)")
         case "dump": write(dump())
         default: write("unknown command")
         }
@@ -133,7 +146,7 @@ enum DebugHooks {
         var s = "presented content=\(bar?.content.frame ?? .zero) window=\(bar?.window?.frame ?? .zero)\n"
         for sess in PluginHost.shared.sessions {
             s += "settings \(sess.settingValues) surfaces=\(sess.surfaces.keys.sorted()) frames=\(sess.framesShown)\n"
-            s += "\(sess.pluginId) \(sess.greeted ? "greeted" : "-") grants=\(sess.grants.sorted()) dropped=\(sess.dropped) region=\(sess.region.map { "\($0)" } ?? "none") frame=\(sess.view.frame) hidden=\(sess.view.isHidden) topics=\(sess.topics.sorted())\n"
+            s += "\(sess.pluginId) \(sess.greeted ? "greeted" : "-") grants=\(sess.grants.sorted()) dropped=\(sess.dropped) region=\(sess.region.map { "\($0)" } ?? "none") frame=\(sess.view.frame) hidden=\(sess.view.isHidden) topics=\(sess.topics.sorted()) framesShown=\(sess.framesShown) coalesced=\(sess.framesCoalesced) surfaceCount=\(sess.surfaces.count) fdsRefused=\(sess.conn.fdsRefused) levels=\(sess.showsLevels)\n"
             func items(_ l: ItemList, _ indent: String) {
                 for v in l.views {
                     var line = "\(indent)\(v.kind) \(v.id) frame=\(v.frame) hidden=\(v.isHidden)"
@@ -150,12 +163,13 @@ enum DebugHooks {
             items(sess.view.list, "  ")
         }
         for l in MediaBridge.shared.links.values {
-            s += "source \(l.id) welcomed=\(l.welcomed) caps=\(l.capabilities) last=\(l.last.keys.sorted())\n"
+            s += "source \(l.id) welcomed=\(l.welcomed) caps=\(l.capabilities) last=\(l.last.keys.sorted()) subscribed=\(l.subscribed)\n"
         }
         for e in Launcher.shared.available() { s += "launcher \(e.id): \(Launcher.shared.statusText(e.id))\n" }
         s += "problems=\(MediaBridge.shared.problems) refused=\(PluginHost.shared.refused.keys.sorted()) approved=\(cfg.approved.keys.sorted()) denied=\(cfg.denied)\n"
-        s += "login=\(SettingsWindow.loginStatus)\n"
-        s += "takeover=\(Takeover.shared.holder?.pluginId ?? "none") priority=\(Takeover.shared.priority) asking=\(AskPanel.shared.isAsking)\n"
+        s += "presented=\((NSApp.delegate as? App)?.presented ?? false) lockedAway=\((NSApp.delegate as? App)?.lockedAway ?? false)\n"
+        s += "login=\(SettingsWindow.loginStatus) \(SettingsWindow.shared.debugCounts)\n"
+        s += "takeover=\(Takeover.shared.holder?.pluginId ?? "none") priority=\(Takeover.shared.priority) guard=\(bar?.takeoverGuard.superview != nil) guardLabel=\(bar?.takeoverGuard.label.stringValue ?? "") asking=\(AskPanel.shared.isAsking) askOnBar=\(bar?.askShown ?? false) panelOpen=\(AskPanel.shared.panelOpen) askTitle=\(AskPanel.shared.debugTitle)\n"
         s += "folderProblem=\(MediaBridge.shared.folderProblem ?? "none") closedAtAccept=\(PluginHost.shared.closedAtAccept) sessions=\(PluginHost.shared.sessions.count)\n"
         for r in PluginHost.shared.waiting { s += "waiting \(r.signer): \(r.identifier)\(r.installed ? " (installed)" : "")\n" }
         for id in cfg.approved.keys.sorted() { s += "grants \(id)=\(grantsFor(id).sorted())\n" }

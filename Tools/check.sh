@@ -1,0 +1,152 @@
+#!/bin/zsh
+# Tools/check.sh [build-dir]: the security and robustness checks from the review, run live against a second,
+# preview-only host with its own folder (GOOBBAR_HOME), so it can run beside the GoobBar on the Touch Bar.
+# Needs a development build (`./build.sh build/dev`). Prints PASS/FAIL per check and exits non-zero on a failure.
+# Leaves nothing behind: the host, the test source and the probes are stopped and the folder removed.
+set -u
+cd "${0:A:h}/.."
+B="${1:-build/dev}"
+[[ -x "$B/GoobBar.app/Contents/MacOS/GoobBar" && -x "$B/GoobProbeFirstParty" ]] || { echo "build $B first (./build.sh $B)"; exit 2 }
+H=$(mktemp -d /tmp/goobbar-check.XXXXXX)          # short: a socket path is at most 104 bytes
+CFG="$H/theme"; mkdir -p "$CFG"
+export GOOBBAR_HOME="$H" GOOBBAR_SOCKET="$H/plugins.sock"
+FAILS=0
+pass() { print "PASS $*" }
+fail() { print "FAIL $*"; FAILS=$((FAILS + 1)) }
+expect() { if eval "$1"; then pass "$2"; else fail "$2"; fi }
+
+HP=""; TP=""
+cleanup() {
+  [[ -n "$HP" ]] && kill "$HP" 2>/dev/null
+  [[ -n "$TP" ]] && kill "$TP" 2>/dev/null
+  pkill -f "$B/GoobProbe" 2>/dev/null
+  sleep 0.5; rm -rf "$H"
+}
+trap cleanup EXIT
+
+hook() {
+  rm -f "$H/debug.out"; print -r -- "$*" > "$H/debug.cmd"; kill -HUP "$HP"
+  for i in {1..150}; do [[ -f "$H/debug.out" ]] && break; sleep 0.02; done; sleep 0.02
+  cat "$H/debug.out" 2>/dev/null
+}
+fds() { lsof -p "$HP" 2>/dev/null | wc -l | tr -d ' ' }
+alive() { kill -0 "$HP" 2>/dev/null }
+# waits for a line in a probe's log
+waitfor() { for i in {1..300}; do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done; return 1 }
+
+print '{"version":1,"source":"custom","custom":"#336699"}' > "$CFG/theme.json"
+"$B/GoobTestSource" --quiet > "$H/ts.log" 2>&1 & TP=$!
+GOOBBAR_PREVIEW=1 GOOB_CONFIG_DIR="$CFG" "$B/GoobBar.app/Contents/MacOS/GoobBar" > "$H/host.log" 2>&1 & HP=$!
+sleep 5
+alive || { echo "the host didn't start"; cat "$H/host.log"; exit 2 }
+
+print "== 1, 10, 8: fast path"
+"$B/GoobProbeFirstParty" abuse fastpath > "$H/fp.log" 2>&1 &
+PP=$!
+if waitfor "$H/fp.log" SURFACE_REVOKE_NOW; then
+  hook grant dev.goob.bar.visualizer surface off > /dev/null
+fi
+wait $PP
+grep -E "PASS|FAIL|ftruncate|frames sent" "$H/fp.log"
+FAILS=$((FAILS + $(grep -c '^[0-9]* FAIL' "$H/fp.log")))
+expect "alive" "the host survived the fast-path attacks"
+sent=$(sed -n 's/.*FRAMES_SENT \([0-9]*\).*/\1/p' "$H/fp.log")
+print "frames sent: $sent in 4 s (the host shows at most 60 a second, the rest coalesced)"
+hook grant dev.goob.bar.visualizer surface on > /dev/null
+
+print "== 2: descriptors"
+before=$(fds)
+"$B/GoobProbeFirstParty" abuse fdflood > "$H/fd.log" 2>&1
+grep -E "PASS|FAIL|sent" "$H/fd.log"
+sleep 1
+after=$(fds)
+print "host descriptors before $before, after $after (1,500 sent)"
+expect "(( after - before < 10 ))" "the host closed the descriptors it was sent"
+expect "alive" "the host survived the descriptor flood"
+
+print "== 3, 9: takeover and levels for a third-party plugin"
+"$B/GoobProbe" abuse takeover > /dev/null 2>&1         # connects once to be listed as waiting
+sleep 0.5
+hook approve dev.goob.probe > /dev/null
+for g in takeover ask topic:media; do hook grant dev.goob.probe $g on > /dev/null; done
+"$B/GoobProbe" abuse takeover > "$H/to.log" 2>&1 &
+PP=$!
+sleep 3
+d=$(hook dump)
+expect "print -r -- \"\$d\" | grep -q 'takeover=dev.goob.probe .*guard=true guardLabel=dev.goob.probe (not signed by a developer)'" "the host draws ✕ and the plugin's signed name during a third-party takeover"
+if waitfor "$H/to.log" HOLDING; then hook grant dev.goob.probe takeover off > /dev/null; fi
+wait $PP
+grep -E "PASS|FAIL|held" "$H/to.log"
+FAILS=$((FAILS + $(grep -c '^[0-9]* FAIL' "$H/to.log")))
+hook grant dev.goob.probe takeover on > /dev/null
+
+print "== 4: ask"
+"$B/GoobProbe" abuse ask > "$H/ask.log" 2>&1 &
+PP=$!
+if waitfor "$H/ask.log" ASKED; then
+  d=$(hook dump)
+  expect "print -r -- \"\$d\" | grep -q 'askOnBar=true panelOpen=false askTitle=dev.goob.probe (not signed by a developer) asks'" "the question waits on the bar, named from the signature, without taking the keyboard"
+  sleep 1
+  hook askdismiss > /dev/null
+fi
+wait $PP
+grep -E "PASS|FAIL" "$H/ask.log"
+FAILS=$((FAILS + $(grep -c '^[0-9]* FAIL' "$H/ask.log")))
+# a question open when the grant is revoked goes
+"$B/GoobProbe" abuse ask > /dev/null 2>&1 &   # (it asks; turned down below by the revoke; its own checks aren't counted)
+PP=$!
+sleep 12
+hook grant dev.goob.probe ask off > /dev/null
+sleep 0.5
+expect "hook dump | grep -q 'asking=false askOnBar=false'" "revoking the ask grant takes the question away"
+kill $PP 2>/dev/null
+
+print "== 5: settings window"
+hook settings > /dev/null; sleep 2
+hook settingsjs "location.href='https://example.com/'" > /dev/null; sleep 1
+hook settingsjs "var f=document.createElement('iframe'); f.src='file:///etc/hosts'; document.body.appendChild(f); 1" > /dev/null; sleep 1
+hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'setting',id:'dev.goob.bar.media',key:'evil',value:'x'})" > /dev/null
+hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'setting',id:'dev.goob.bar.media',key:'visualiser',value:'nonsense'})" > /dev/null
+sleep 0.5
+d=$(hook dump)
+print -r -- "$d" | grep -o 'refusedNavigations=[0-9]* refusedMessages=[0-9]* url=[^ ]*'
+expect "print -r -- \"\$d\" | grep -q 'url=settings.html'" "the page stayed the bundled one"
+expect "print -r -- \"\$d\" | grep -qE 'refusedNavigations=[2-9]'" "navigation away and a frame to another file were refused"
+expect "print -r -- \"\$d\" | grep -qE 'refusedMessages=[2-9]'" "an undeclared key and an invalid choice were refused"
+expect "! grep -q evil '$H/config.json' 2>/dev/null" "nothing undeclared was stored"
+expect "[[ \$(hook set media visualiser nonsense) == refused && \$(hook set media visualiser compact) == ok ]]" "the hook path checks values too"
+hook set media visualiser behind > /dev/null
+
+print "== 6, 9: lock screen; levels only while seen"
+sleep 1
+expect "hook dump | grep -q 'subscribed=.*levels'" "levels are asked for while the media plugin is shown"
+hook screens lock > /dev/null; sleep 0.5
+d=$(hook dump)
+expect "print -r -- \"\$d\" | grep -q 'presented=false lockedAway=true'" "locking takes the bar down"
+expect "! print -r -- \"\$d\" | grep -q 'subscribed=.*levels'" "and the sources stop computing levels"
+hook screens wake > /dev/null; sleep 0.3
+expect "hook dump | grep -q 'presented=false'" "the display waking behind the lock screen doesn't bring it back"
+hook screens unlock > /dev/null; sleep 0.5
+expect "hook dump | grep -q 'presented=true lockedAway=false'" "unlocking brings it back"
+
+print "== 7: theme files"
+expect "hook theme | grep -q '#336699'" "a normal theme file is read"
+rm "$CFG/theme.json"; mkfifo "$CFG/theme.json"
+t0=$(date +%s)
+hook theme > /dev/null
+expect "alive && (( \$(date +%s) - t0 < 3 ))" "a FIFO named theme.json doesn't hang the host"
+rm "$CFG/theme.json"
+head -c 5000000 /dev/zero | tr '\0' ' ' > "$H/big.json"; ln -s "$H/big.json" "$CFG/theme.json"
+expect "hook theme | grep -q 'seed.: <null>\\|\"seed\": <null>\\|seed\": null\\|seed.: null'" "a symbolic link to 5 MB is not followed"
+rm "$CFG/theme.json"
+print '{"version":1,"source":"external"}' > "$CFG/theme.json"
+print '{"version":1,"seed":"#123456","dark":{"accent-text":"#aabbcc","evil":"<script>","x":{"deep":1}},"light":{"accent":"#112233"},"extra":"payload"}' > "$CFG/external.json"
+sleep 2.5
+p=$(hook pagetheme)
+print -r -- "$p" | grep -o '"external":{[^}]*}[^}]*}[^}]*}'
+expect "print -r -- \"\$p\" | grep -q aabbcc && ! print -r -- \"\$p\" | grep -qE 'script|payload|deep'" "only checked colours reach the settings page"
+
+alive || fail "the host is still running at the end"
+print
+(( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"
+exit $(( FAILS > 0 ))

@@ -43,6 +43,8 @@ final class BarView: NSView {
     let toastLabel = NSTextField(labelWithString: "")
     private var toastTimer: Timer?
     private var regions: [RegionView] = []
+    /// The host's own mark during a takeover: a close button the plugin can't draw over.
+    let takeoverGuard = TakeoverGuard()
     static let edge: CGFloat = 6, between: CGFloat = 8
 
     override init(frame: NSRect) {
@@ -90,15 +92,21 @@ final class BarView: NSView {
             return ia != ib ? ia < ib : a.connectedAt < b.connectedAt
         }
         let avail = barSize.width - 2 * Self.edge
-        // a takeover: its plugin alone, across the whole bar; everyone else is told it isn't shown meanwhile
+        // a takeover: its plugin alone, across the whole bar but for the host's close button (and, for a
+        // third-party plugin, its name) at the left edge; everyone else is told it isn't shown meanwhile
         if let t = Takeover.shared.holder, t.greeted {
-            let f = NSRect(x: Self.edge, y: 0, width: avail, height: barSize.height)
+            let gw = takeoverGuard.show(for: t)
+            takeoverGuard.frame = NSRect(x: Self.edge, y: 0, width: gw, height: barSize.height)
+            content.addSubview(takeoverGuard, positioned: .above, relativeTo: nil)
+            let f = NSRect(x: Self.edge + gw + Self.between, y: 0, width: avail - gw - Self.between, height: barSize.height)
             for s in live where s !== t { s.view.isHidden = true; s.sendSize(width: 0, shown: false) }
             if t.view.frame != f { t.view.frame = f }
             t.view.isHidden = false
             t.sendSize(width: f.width, shown: true)
+            MediaBridge.shared.levelsInterestChanged()
             return
         }
+        takeoverGuard.removeFromSuperview()
         var shown = ordered
         func room(_ list: [PluginSession]) -> Double { Double(avail - Self.between * CGFloat(max(0, list.count - 1))) }
         // 1. everyone gets min; drop the lowest priority (ties: the one placed last) until it fits
@@ -144,6 +152,7 @@ final class BarView: NSView {
             s.view.isHidden = true
             s.sendSize(width: 0, shown: false)
         }
+        MediaBridge.shared.levelsInterestChanged()
     }
 
     /// The widest region that is shown (toasts take its place for a while).
@@ -188,6 +197,39 @@ final class BarView: NSView {
         }
     }
 
+    /// A plugin's question (`ask`), across the whole bar above everything: the host's own view, with Reply (opens
+    /// the panel) and ✕ (turns it down). nil takes it away.
+    private lazy var askBar: NSView = {
+        let v = NSView(); v.wantsLayer = true
+        v.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+        v.layer?.cornerRadius = 7
+        let label = NSTextField(labelWithString: ""); label.tag = 1
+        label.font = .systemFont(ofSize: 14, weight: .semibold); label.textColor = .white
+        label.lineBreakMode = .byTruncatingTail
+        let mark = NSImageView(image: bakedSymbol("text.bubble", 13) ?? NSImage()); mark.tag = 2
+        let reply = NSButton(title: "Reply", target: AskPanel.shared, action: #selector(AskPanel.openPanel)); reply.tag = 3
+        reply.bezelStyle = .rounded
+        let no = NSButton(); no.isBordered = false; no.image = bakedSymbol("xmark", 13); no.imagePosition = .imageOnly
+        no.target = AskPanel.shared; no.action = #selector(AskPanel.dismiss); no.tag = 4
+        for x in [mark, label, reply, no] { v.addSubview(x) }
+        return v
+    }()
+    func showAsk(_ text: String?) {
+        guard let text else { askBar.removeFromSuperview(); return }
+        let f = NSRect(x: Self.edge, y: 0, width: bounds.width - 2 * Self.edge, height: bounds.height)
+        askBar.frame = content.convert(f, to: self)
+        let w = askBar.frame.width
+        askBar.viewWithTag(2)?.frame = NSRect(x: 8, y: 7, width: 18, height: 16)
+        askBar.viewWithTag(4)?.frame = NSRect(x: w - 34, y: 0, width: 32, height: 30)
+        askBar.viewWithTag(3)?.frame = NSRect(x: w - 34 - 86, y: 1, width: 80, height: 28)
+        if let l = askBar.viewWithTag(1) as? NSTextField {
+            l.stringValue = text.replacingOccurrences(of: "\n", with: " ")
+            l.frame = NSRect(x: 32, y: 6, width: w - 32 - 128, height: 18)
+        }
+        addSubview(askBar, positioned: .above, relativeTo: nil)
+    }
+    var askShown: Bool { askBar.superview != nil }
+
     /// The system modal window is a few points wider than this view: move the content so its middle is the glass's.
     func centreOnGlass() {
         guard let w = window else { return }
@@ -196,6 +238,39 @@ final class BarView: NSView {
         if content.frame != f { content.frame = f }
     }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); centreOnGlass() }
+}
+
+/// Drawn by the host at the left edge while a plugin holds the whole bar: ✕ gives the bar back (and keeps that
+/// plugin from taking it again for two minutes); a third-party plugin's name, from its signature, beside it.
+final class TakeoverGuard: NSView {
+    let close = NSButton()
+    let label = NSTextField(labelWithString: "")
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        layer?.cornerRadius = 7
+        close.isBordered = false
+        close.image = bakedSymbol("xmark", 13)
+        close.imagePosition = .imageOnly
+        close.target = Takeover.shared
+        close.action = #selector(Takeover.closeByUser)
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.textColor = NSColor.white.withAlphaComponent(0.75)
+        label.lineBreakMode = .byTruncatingTail
+        addSubview(close); addSubview(label)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    /// Sets it up for `s` and returns the width it needs.
+    func show(for s: PluginSession) -> CGFloat {
+        let third = !isFirstParty(s.pluginId)
+        label.stringValue = third ? s.verifiedName : ""
+        label.isHidden = !third
+        let lw = third ? min(220, ceil(label.intrinsicContentSize.width)) : 0
+        close.frame = NSRect(x: 0, y: 0, width: 32, height: 30)
+        label.frame = NSRect(x: 30, y: (30 - 16) / 2, width: lw, height: 16)
+        return 32 + (third ? lw + 8 : 0)
+    }
 }
 
 // MARK: - App
@@ -283,8 +358,13 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
             self?.screensSlept()
         }
         nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.screensWoke("display woke") }
+        // nothing of the plugins' on a locked Mac (a banner, a message): the bar goes when the screen locks
+        // and comes back once it is unlocked; the display waking behind the lock screen doesn't bring it back
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            self?.screenLocked()
+        }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
-            self?.screensWoke("screen unlocked")
+            self?.screenUnlocked()
         }
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(appsChanged), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
@@ -337,6 +417,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
 
     /// Shows the bar again (the system can push it aside); does nothing while it is handed back or yielded.
     @objc func present() {
+        if Self.isScreenLocked { if presented { lockAway() }; return }
         if let w = previewWindow { presented = true; w.orderFrontRegardless(); sendVisible(true); return }
         guard mayPresent else { return }
         // the tray item goes into the Control Strip only once GoobBar takes the bar (not while it yields to LyricsBar)
@@ -371,12 +452,41 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
     func screensSlept() { screensAsleep = true; sendVisible(false) }
     func screensWoke(_ why: String) {
         screensAsleep = false
-        if presented || previewWindow != nil { present() }
+        if (presented || previewWindow != nil) && !Self.isScreenLocked { present() }
         MediaBridge.shared.refreshStates(why)
+    }
+
+    /// Whether the session's screen is locked now (the lock screen is up), from the window server.
+    static var isScreenLocked: Bool {
+        #if GOOB_DEBUG_HOOKS
+        if let d = debugLocked { return d }
+        #endif
+        let d = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return (d?["CGSSessionScreenIsLocked"] as? Bool) ?? ((d?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false)
+    }
+    #if GOOB_DEBUG_HOOKS
+    /// The `screens lock|unlock` hook pretends the screen is locked or not (nil: ask the window server).
+    static var debugLocked: Bool?
+    #endif
+    /// The bar was taken down because the screen locked; it comes back on unlock.
+    private(set) var lockedAway = false
+    private func lockAway() {
+        guard presented else { return }
+        handBack()
+        view.showAsk(nil)
+        lockedAway = true
+    }
+    func screenLocked() { lockAway() }
+    func screenUnlocked() {
+        guard !Self.isScreenLocked else { return }
+        if lockedAway { lockedAway = false; present() }
+        if AskPanel.shared.isAsking && !AskPanel.shared.panelOpen { AskPanel.shared.reshow() }
+        MediaBridge.shared.refreshStates("screen unlocked")
     }
 
     func sendVisible(_ v: Bool) {
         for s in PluginHost.shared.sessions where s.greeted { s.conn.send(["type": "visible", "visible": v && !screensAsleep && !s.view.isHidden]) }
+        MediaBridge.shared.levelsInterestChanged()
     }
 
     @objc func showOnBar() { yieldToLyricsBar = false; setBarHidden(false) }
@@ -562,11 +672,21 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
 }
 
 /// Stores a plugin setting the user changed and tells the plugin (also used by the debug hook `set`).
-func setPluginSetting(_ id: String, _ key: String, _ value: SettingValue) {
+/// Stores a plugin setting the user changed, only when the connected plugin declared that key and the value fits
+/// its kind (a switch takes a bool, a choice one of its options); returns whether it was stored.
+@discardableResult
+func setPluginSetting(_ id: String, _ key: String, _ value: SettingValue) -> Bool {
+    guard let decl = PluginHost.shared.sessions.first(where: { $0.greeted && $0.pluginId == id })?.settings.first(where: { $0.str("key") == key }) else { return false }
+    switch (decl.str("kind"), value) {
+    case ("switch", .bool): break
+    case ("choice", .string(let v)) where decl.objs("options").contains(where: { $0.str("value") == v }): break
+    default: return false
+    }
     var all = cfg.pluginSettings[id] ?? [:]
     all[key] = value
     ConfigStore.shared.c.pluginSettings[id] = all
     for s in PluginHost.shared.sessions where s.greeted && s.pluginId == id { s.sendSettings() }
+    return true
 }
 
 let app = NSApplication.shared

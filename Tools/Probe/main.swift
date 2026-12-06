@@ -11,6 +11,12 @@
 //     A plugin without a region that takes the whole bar over for [seconds] (as a notification banner would),
 //     optionally asks for a reply, and releases the bar after half the time.
 //
+//   GoobProbe abuse fastpath|fdflood|takeover|ask
+//     The review's attacks, each printing PASS or FAIL lines (Tools/check.sh runs them against a second host):
+//     a fast-path buffer truncated, lied about and rewritten during the copy, plus a frame flood; descriptors
+//     flooded with SCM_RIGHTS; a takeover held for ever, at high priority, and after it ended; questions asked
+//     over and over.
+//
 //   GoobProbe hostile <case> [seconds]
 //     Speaks the protocol by hand (raw lines, so it can send what JSONSerialization won't) and sends what a broken
 //     or hostile plugin might. Cases:
@@ -143,7 +149,10 @@ final class Raw {
         guard let req = GoobBarPlugin.hostRequirement, Trust.peer(of: fd, satisfies: req) else { say("the listener isn't GoobBar"); close(fd); return nil }
         self.fd = fd
         conn = LineConnection(fd: fd)
+        conn.receivesFds = true
     }
+    /// Sees every message first (the `abuse` cases).
+    var onMessage: ((JSON) -> Void)?
 
     /// Writes one line exactly as given. False once the host has closed the connection.
     @discardableResult
@@ -163,6 +172,7 @@ final class Raw {
 
     func open(id: String, done: @escaping () -> Void) {
         conn.start(on: .main, { [self] m in
+            onMessage?(m)
             if m.str("type") == "welcome" { welcomed = true; say("welcome, grants \((m.list("grants") as? [String]) ?? [])"); done() }
             else if counting {
                 let k = m.str("type") == "topicReply" ? "topicReply/" + (m.obj("msg")?.str("type") ?? "?") + "/" + (m.obj("msg")?.str("code") ?? "")
@@ -346,6 +356,8 @@ func runConsumer(_ c: String) {
 
 if mode == "trust" {
     runTrust()
+} else if mode == "abuse" {
+    runAbuse(args.count > 2 ? args[2] : "")
 } else if mode == "banner" {
     runBanner()
 } else if mode == "connflood" {

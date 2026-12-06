@@ -159,16 +159,23 @@ final class LineConnection {
         }
     }
 
-    /// Set before `start`: read with `recvmsg` and keep descriptors passed with `SCM_RIGHTS` for `takeFd()`, in the
-    /// order they came (they arrive with the bytes of the line they belong to, so before that line is delivered).
+    /// Set before `start`: keep descriptors passed with `SCM_RIGHTS` for `takeFd()`, in the order they came (they
+    /// arrive with the bytes of the line they belong to, so before that line is delivered). At most `maxFds` wait;
+    /// any beyond that are closed. Without it every passed descriptor is closed at once: a socket is always read
+    /// with `recvmsg`, because on Darwin a descriptor sent with `SCM_RIGHTS` lands in the receiver's table even
+    /// when the receiver reads with plain `read()`, so a peer could otherwise fill the host's descriptor table.
     var receivesFds = false
+    static let maxFds = 4
     private var fdQueue: [Int32] = []
+    /// Descriptors received and closed because nobody expected them (for the debug dump and the checks).
+    private(set) var fdsRefused = 0
     func takeFd() -> Int32? { lock.lock(); defer { lock.unlock() }; return fdQueue.isEmpty ? nil : fdQueue.removeFirst() }
 
     private func readSome(_ buf: inout [UInt8]) -> Int {
-        guard receivesFds else { return read(fd, &buf, buf.count) }
         let hdr = MemoryLayout<cmsghdr>.size
-        var control = [UInt8](repeating: 0, count: 256)
+        // room for far more descriptors than one message can usefully carry; a truncated control message
+        // (MSG_CTRUNC) means descriptors may have been installed that we can't see, so the peer is dropped
+        var control = [UInt8](repeating: 0, count: 8192)
         return buf.withUnsafeMutableBytes { b -> Int in
             var iov = iovec(iov_base: b.baseAddress, iov_len: b.count)
             return withUnsafeMutablePointer(to: &iov) { iovp in
@@ -176,10 +183,8 @@ final class LineConnection {
                     var msg = msghdr(msg_name: nil, msg_namelen: 0, msg_iov: iovp, msg_iovlen: 1,
                                      msg_control: c.baseAddress, msg_controllen: socklen_t(c.count), msg_flags: 0)
                     let n = recvmsg(fd, &msg, 0)
-                    guard n > 0 else { return n }
-                    // walk the control messages; keep every passed descriptor
                     var off = 0
-                    let total = Int(msg.msg_controllen)
+                    let total = n >= 0 ? Int(msg.msg_controllen) : 0
                     while off + hdr <= total {
                         let h = c.load(fromByteOffset: off, as: cmsghdr.self)
                         let len = Int(h.cmsg_len)
@@ -188,17 +193,24 @@ final class LineConnection {
                             var p = off + hdr
                             while p + 4 <= off + len {
                                 let got = c.load(fromByteOffset: p, as: Int32.self)
-                                lock.lock(); fdQueue.append(got); lock.unlock()
+                                lock.lock()
+                                if receivesFds && fdQueue.count < Self.maxFds { fdQueue.append(got) }
+                                else { Darwin.close(got); fdsRefused += 1 }
+                                lock.unlock()
                                 p += 4
                             }
                         }
                         off += (len + 3) & ~3
                     }
+                    if n > 0 && msg.msg_flags & MSG_CTRUNC != 0 { return -1 }
                     return n
                 }
             }
         }
     }
+
+    /// Closes descriptors still waiting (the connection is over).
+    private func closeWaitingFds() { lock.lock(); for f in fdQueue { Darwin.close(f) }; fdQueue = []; lock.unlock() }
 
     /// A limit on what the other side may send: `perSecond` messages (and `bytesPerSecond`) sustained, `burst` at
     /// once. Lines over the limit are dropped unread, on the reading thread, so they cost the receiver almost
@@ -390,6 +402,7 @@ final class LineConnection {
             }
             lock.lock(); closed = true; let left = fdQueue; fdQueue = []; lock.unlock()
             left.forEach { close($0) }                                         // passed but never taken
+            closeWaitingFds()
             out.async { close(self.fd) }                                     // after anything already being written
             queue.async(execute: ended)
         }

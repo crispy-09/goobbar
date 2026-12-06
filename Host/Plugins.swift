@@ -103,6 +103,8 @@ final class PluginSession {
                 error(m, "denied", "Not allowed to read \(capped(t, 32))"); return
             }
             if let t = list.first(where: { !["media", "media.levels"].contains($0) }) { error(m, "unsupported", "No topic \(capped(t, 32))"); return }
+            // sound levels are shown, never passed on (the contract's "Sound levels"): GoobBar's own plugins only
+            if list.contains("media.levels") && !isFirstParty(pluginId) { error(m, "denied", "Sound levels are for GoobBar's own plugins"); return }
             let new = Set(list).subtracting(topics)
             let levelsBefore = topics.contains("media.levels")
             topics = Set(list)
@@ -229,14 +231,24 @@ final class PluginSession {
     final class Surface {
         let item: String, width: Int, height: Int, stride: Int, buffers: Int
         let base: UnsafeMutableRawPointer, bytes: Int
-        /// Buffers the plugin has handed over and not yet had back.
-        var hostOwns = Set<Int>()
-        init(item: String, width: Int, height: Int, buffers: Int, base: UnsafeMutableRawPointer, bytes: Int) {
+        /// The host's own descriptor of the shared memory, kept to check its size before every copy.
+        let fd: Int32
+        /// A frame is being copied (off the main thread) or the display-rate pause after one is still running.
+        var busy = false
+        /// The newest frame handed over while busy; an older one waiting is given back unshown (coalesced).
+        var pending: Int?
+        var coalesced = 0
+        init(item: String, width: Int, height: Int, buffers: Int, base: UnsafeMutableRawPointer, bytes: Int, fd: Int32) {
             self.item = item; self.width = width; self.height = height; self.buffers = buffers
-            stride = width * 4; self.base = base; self.bytes = bytes
+            stride = width * 4; self.base = base; self.bytes = bytes; self.fd = fd
         }
-        deinit { munmap(base, bytes) }
+        /// Whether the shared memory still holds all `bytes` (a POSIX shared memory object can't shrink on macOS,
+        /// but the copy doesn't rely on that alone).
+        var intact: Bool { var st = stat(); return fstat(fd, &st) == 0 && st.st_size >= off_t(bytes) }
+        deinit { munmap(base, bytes); close(fd) }
     }
+    /// Frames are copied on this queue, never on the main thread; at most one per surface at a time.
+    static let copyQueue = DispatchQueue(label: "dev.goob.bar.frames", qos: .userInteractive)
     private(set) var surfaces: [String: Surface] = [:]
     /// Frames shown, for the debug dump.
     private(set) var framesShown = 0
@@ -251,38 +263,80 @@ final class PluginSession {
         let n = clampedInt(m.num("buffers"), 1, 3) ?? 2
         guard surfaces[item] != nil || surfaces.count < Limits.surfacesPerPlugin else { error(m, "busy", "At most \(Limits.surfacesPerPlugin) surfaces"); return }
         let bytes = n * w * h * 4
-        // shared memory: a temporary file in the user's own temporary folder, unlinked at once so that only the two
-        // processes hold it (Swift can't call the variadic shm_open; the effect is the same)
-        var path = Array((NSTemporaryDirectory() + "goobbar-surface-XXXXXX").utf8CString)
-        let fd = mkstemp(&path)
+        // POSIX shared memory (Host/CShim: shm_open is variadic), unlinked at once so that only the two processes
+        // hold it, and sized once: on macOS its size can't be changed again, so the plugin can't shrink it under
+        // the host's copy (a truncated file would make the copy die of SIGBUS)
+        let fd = goob_shm_create(bytes)
         guard fd >= 0 else { error(m, "internal", "Couldn't make the shared memory"); return }
-        unlink(String(cString: path))
-        guard ftruncate(fd, off_t(bytes)) == 0, let p = mmap(nil, bytes, PROT_READ, MAP_SHARED, fd, 0), p != MAP_FAILED else {
+        guard let p = mmap(nil, bytes, PROT_READ, MAP_SHARED, fd, 0), p != MAP_FAILED else {
             close(fd); error(m, "internal", "Couldn't map the shared memory"); return
         }
-        surfaces[item] = Surface(item: item, width: w, height: h, buffers: n, base: p, bytes: bytes)   // replaces (and unmaps) an older one
+        let mine = dup(fd)
+        guard mine >= 0 else { munmap(p, bytes); close(fd); error(m, "internal", "Couldn't keep the shared memory"); return }
+        surfaces[item] = Surface(item: item, width: w, height: h, buffers: n, base: p, bytes: bytes, fd: mine)   // replaces (and unmaps) an older one
         var body: JSON = ["type": "surface", "item": item, "stride": w * 4, "buffers": n, "pixelWidth": w, "pixelHeight": h,
                           "format": "BGRA8-premultiplied"]
         if let id = m["id"] { body["re"] = id }
         conn.send(body, passing: fd)
     }
 
+    /// `frame`: the buffer is the host's until it is released. At most one copy per surface is under way, and
+    /// a new one starts no sooner than a display frame (1/60 s) after the last; frames handed over meanwhile are
+    /// coalesced to the newest (the older is given back unshown). The copy runs off the main thread.
     private func frame(_ m: JSON) {
+        guard grants.contains("surface") else { return }
         guard let item = m.str("item"), let sf = surfaces[item], let b = clampedInt(m.num("buffer"), -1, 99), b >= 0, b < sf.buffers else { return }
-        // the buffer is the host's until it is released: copied to the screen here, then given back at once
-        let src = UnsafeRawPointer(sf.base + b * sf.stride * sf.height)
-        for v in allViews(view.list) where v.id == item { (v as? SurfaceItem)?.show(src, width: sf.width, height: sf.height, stride: sf.stride) }
-        conn.send(["type": "released", "item": item, "buffer": b])
-        framesShown += 1
+        if sf.busy {
+            if let old = sf.pending, old != b { conn.send(["type": "released", "item": item, "buffer": old]); sf.coalesced += 1 }
+            sf.pending = b
+            return
+        }
+        startCopy(sf, b)
     }
 
-    func dropSurfaces() { surfaces = [:] }
+    private func startCopy(_ sf: Surface, _ b: Int) {
+        sf.busy = true
+        let views = allViews(view.list).compactMap { $0.id == sf.item ? $0 as? SurfaceItem : nil }
+        let started = Date()
+        Self.copyQueue.async { [weak self] in
+            var filled: [(SurfaceItem, IOSurface)] = []
+            if sf.intact {
+                let src = UnsafeRawPointer(sf.base + b * sf.stride * sf.height)
+                for v in views { if let s = v.fill(src, width: sf.width, height: sf.height, stride: sf.stride) { filled.append((v, s)) } }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.surfaces[sf.item] === sf { for (v, s) in filled { v.present(s) } }
+                self.conn.send(["type": "released", "item": sf.item, "buffer": b])
+                if !filled.isEmpty { self.framesShown += 1 }
+                let wait = max(0, 1.0 / 60 - Date().timeIntervalSince(started))
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                    sf.busy = false
+                    guard let self, self.surfaces[sf.item] === sf, let p = sf.pending else { sf.pending = nil; return }
+                    sf.pending = nil
+                    self.startCopy(sf, p)
+                }
+            }
+        }
+    }
+
+    /// Frames given back unshown because newer ones came (for the dump and the checks).
+    var framesCoalesced: Int { surfaces.values.reduce(0) { $0 + $1.coalesced } }
+
+    func dropSurfaces() {
+        surfaces = [:]
+        for v in allViews(view.list) { (v as? SurfaceItem)?.blank() }
+    }
 
     /// The user changed this plugin's grants: tell it, and stop what it may no longer do.
     func regrant() {
         let g = grantsFor(pluginId)
         guard g != grants else { return }
+        let lost = grants.subtracting(g)
         grants = g
+        if lost.contains("surface") { dropSurfaces() }          // "Draw its own pictures" off: its pictures go
+        if lost.contains("takeover"), Takeover.shared.holder === self { Takeover.shared.end("revoked") }
+        if lost.contains("ask") { AskPanel.shared.sessionEnded(self) }
         topics = topics.filter { g.contains("topic:\($0.split(separator: ".").first.map(String.init) ?? $0)") }
         MediaBridge.shared.levelsInterestChanged()
         conn.send(["type": "grants", "grants": Array(g).sorted()])
@@ -359,12 +413,33 @@ final class PluginSession {
     private func takeover(_ m: JSON) {
         guard grants.contains("takeover") else { error(m, "denied", "Not allowed to take the whole bar"); return }
         let pri = m.str("priority") == "high" ? 1 : 0
-        let secs = m.num("seconds", in: 1...(pri == 1 ? 120 : 30)) ?? 8
-        if let h = Takeover.shared.holder, h !== self, Takeover.shared.priority >= pri {
-            error(m, "busy", "\(h.name) has the bar"); return
+        if pri == 1 && !isFirstParty(pluginId) { error(m, "denied", "High priority is for GoobBar's own plugins"); return }
+        switch Takeover.shared.request(self, priority: pri, seconds: m.num("seconds", in: 1...Takeover.cap(pri)) ?? 8) {
+        case .given(let secs): reply(m, ["type": "ok", "seconds": secs])
+        case .busy(let why): error(m, "busy", why)
         }
-        Takeover.shared.start(self, priority: pri, seconds: secs)
-        reply(m, ["type": "ok", "seconds": secs])
+    }
+
+    /// Gets sound levels now: a first-party plugin that subscribed to `media.levels` and is on the bar and seen
+    /// (not hidden by layout or a takeover, the bar presented, the display awake). Sources compute levels only
+    /// while some plugin does.
+    var showsLevels: Bool {
+        guard greeted, topics.contains("media.levels"), isFirstParty(pluginId), !view.isHidden, view.superview != nil else { return false }
+        guard let app = NSApp.delegate as? App else { return false }
+        return app.presented && !app.screensAsleep
+    }
+
+    /// Who this plugin is, from its signature (never its own `hello` name): for the takeover and ask marks.
+    var verifiedName: String {
+        if isFirstParty(pluginId) {
+            switch pluginId {
+            case "dev.goob.bar.media": return "Now Playing"
+            case "dev.goob.link", "dev.goob.link.bar", "dev.gooblink.mac": return "GoobLink"
+            case "dev.goob.bar.visualizer": return "Visualiser"
+            default: return pluginId
+            }
+        }
+        return pluginId + (identity.team.map { " (team \($0))" } ?? " (not signed by a developer)")
     }
 
     func sendSize(width: CGFloat, shown: Bool) {
@@ -837,28 +912,61 @@ final class Launcher {
     }
 }
 
-/// Who has the whole bar (`takeover`), with what priority (0 normal: a banner; 1 high: a ringing call) and until
-/// when. One at a time: a higher priority takes it from a lower one (which is told `takeoverEnded`, `preempted`);
-/// an equal or lower one gets `busy`.
+/// Who has the whole bar (`takeover`), with what priority (0 normal: a banner; 1 high: a ringing call, first-party
+/// plugins only) and until when. One at a time: a higher priority takes it from a lower one (which is told
+/// `takeoverEnded`, `preempted`); an equal or lower one gets `busy`. Asking again while holding the bar extends it,
+/// but never past `cap` from when it was first taken, and after the bar goes back the same plugin waits
+/// `cooldown` (two minutes after the user closed it) before it may take it again. While a takeover is up the host
+/// draws a close button at the left edge, with the plugin's name from its signature for third-party plugins.
 final class Takeover {
     static let shared = Takeover()
+    static func cap(_ priority: Int) -> Double { priority == 1 ? 120 : 30 }
+    static let cooldown = 15.0, userCooldown = 120.0
     private(set) weak var holder: PluginSession?
     private(set) var priority = 0
     private var timer: Timer?
+    private var startedAt = Date()
+    private var cooldownUntil: [String: Date] = [:]
 
-    func start(_ s: PluginSession, priority: Int, seconds: Double) {
-        if let h = holder, h !== s { h.conn.send(["type": "takeoverEnded", "reason": "preempted"]) }
-        holder = s; self.priority = priority
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.end("timeout") }
+    enum Answer { case given(Double), busy(String) }
+
+    func request(_ s: PluginSession, priority pri: Int, seconds: Double) -> Answer {
+        let now = Date()
+        if let until = cooldownUntil[s.pluginId], until > now {
+            return .busy("It had the bar a moment ago; again in \(Int(until.timeIntervalSince(now).rounded(.up))) s")
+        }
+        if let h = holder, h !== s {
+            if priority >= pri { return .busy("Another plugin has the bar") }
+        }
+        if holder === s {
+            let left = Self.cap(max(pri, priority)) - now.timeIntervalSince(startedAt)
+            guard left >= 1 else { return .busy("Held for as long as allowed") }
+            let secs = min(seconds, left)
+            priority = max(priority, pri)
+            arm(secs)
+            return .given(secs)
+        }
+        if let h = holder { h.conn.send(["type": "takeoverEnded", "reason": "preempted"]) }
+        holder = s; priority = pri; startedAt = now
+        arm(seconds)
         PluginHost.shared.bar?.addRegion(s.view)
         PluginHost.shared.bar?.layoutRegions()
+        return .given(seconds)
     }
-    /// Gives the bar back: the holder is told why (`released`, `timeout`, `ended` when it went away).
+    private func arm(_ secs: Double) {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: secs, repeats: false) { [weak self] _ in self?.end("timeout") }
+    }
+    /// Gives the bar back: the holder is told why (`released`, `timeout`, `revoked`, `user` when the user closed
+    /// it; nothing when it went away, `ended`).
     func end(_ reason: String) {
         timer?.invalidate(); timer = nil
-        if let h = holder, reason != "ended" { h.conn.send(["type": "takeoverEnded", "reason": reason]) }
+        if let h = holder {
+            if reason != "ended" { h.conn.send(["type": "takeoverEnded", "reason": reason]) }
+            cooldownUntil[h.pluginId] = Date() + (reason == "user" ? Self.userCooldown : Self.cooldown)
+        }
         holder = nil; priority = 0
         PluginHost.shared.bar?.layoutRegions()
     }
+    @objc func closeByUser() { end("user") }
 }

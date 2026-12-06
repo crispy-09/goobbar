@@ -66,8 +66,19 @@ struct Config: Codable {
 
 final class ConfigStore {
     static let shared = ConfigStore()
-    static let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("GoobBar", isDirectory: true)
+    /// GoobBar's folder: config, plugin socket, lock, installed plugins, hook files. Development builds take
+    /// `GOOBBAR_HOME` (an absolute path) instead, so a second host can run beside the one on the Touch Bar with
+    /// its own socket and lock (use it with `GOOBBAR_PREVIEW=1`); release builds ignore it.
+    static let dir: URL = {
+        #if GOOB_DEBUG_HOOKS
+        if let h = ProcessInfo.processInfo.environment["GOOBBAR_HOME"], h.hasPrefix("/") {
+            try? FileManager.default.createDirectory(atPath: h, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            return URL(fileURLWithPath: h, isDirectory: true)
+        }
+        #endif
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("GoobBar", isDirectory: true)
+    }()
     static let changed = Notification.Name("GoobBarConfigChanged")
     private var url: URL { Self.dir.appendingPathComponent("config.json") }
 

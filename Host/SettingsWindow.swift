@@ -6,7 +6,14 @@ import AppKit
 import ServiceManagement
 import WebKit
 
-final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate {
+/// The page's web view: nothing can be dropped on it (a dropped file or link would otherwise be opened in it).
+final class SettingsWebView: WKWebView {
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { [] }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { [] }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { false }
+}
+
+final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     static let shared = SettingsWindow()
     private var window: NSWindow?
     private var web: WKWebView?
@@ -26,7 +33,10 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate {
     private func make() {
         let cfgW = WKWebViewConfiguration()
         cfgW.userContentController.add(self, name: "goobbar")
-        let w = WKWebView(frame: NSRect(x: 0, y: 0, width: 780, height: 540), configuration: cfgW)
+        let w = SettingsWebView(frame: NSRect(x: 0, y: 0, width: 780, height: 540), configuration: cfgW)
+        w.unregisterDraggedTypes()
+        w.navigationDelegate = self
+        w.uiDelegate = self
         w.setValue(false, forKey: "drawsBackground")       // the page paints its own background (no white flash)
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 540),
                            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -40,13 +50,34 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate {
         win.center()
         win.setFrameAutosaveName("GoobBarSettings")
         window = win; web = w
-        if let page = Bundle.main.url(forResource: "settings", withExtension: "html") {
-            w.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+        if let page = Self.page {
+            w.loadFileURL(page, allowingReadAccessTo: page)
         }
     }
+    /// The one page this window may show: the bundled settings page.
+    static let page = Bundle.main.url(forResource: "settings", withExtension: "html")?.standardizedFileURL
+    static func isPage(_ u: URL?) -> Bool {
+        guard let u = u?.standardizedFileURL, let p = page, u.isFileURL else { return false }
+        return u.path == p.path
+    }
+
+    // MARK: navigation: the bundled page only
+
+    func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let ok = a.targetFrame?.isMainFrame == true && Self.isPage(a.request.url)
+        if !ok { refusedNavigations += 1 }
+        decisionHandler(ok ? .allow : .cancel)
+    }
+    func webView(_ w: WKWebView, createWebViewWith c: WKWebViewConfiguration, for a: WKNavigationAction, windowFeatures f: WKWindowFeatures) -> WKWebView? {
+        refusedNavigations += 1; return nil
+    }
+    /// Navigations refused (for the dump and the checks).
+    private(set) var refusedNavigations = 0
+    private(set) var refusedMessages = 0
     func windowWillClose(_ n: Notification) {}
 
     #if GOOB_DEBUG_HOOKS
+    var debugCounts: String { "refusedNavigations=\(refusedNavigations) refusedMessages=\(refusedMessages) url=\(web?.url?.lastPathComponent ?? "-")" }
     func run(_ js: String, _ done: @escaping (String) -> Void) {
         guard let web else { done("not open"); return }
         web.evaluateJavaScript(js) { r, e in done(e.map { "error: \($0)" } ?? "\(r ?? "ok")") }
@@ -108,6 +139,9 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate {
     // MARK: page → host
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        // only the bundled page itself, in the main frame, may ask for anything
+        guard message.frameInfo.isMainFrame, Self.isPage(message.frameInfo.request.url), Self.isPage(web?.url),
+              message.webView === web else { refusedMessages += 1; return }
         guard let m = message.body as? [String: Any], let type = m["type"] as? String else { return }
         let id = m["id"] as? String ?? ""
         switch type {
@@ -131,8 +165,10 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate {
         case "startAgain": Launcher.shared.startAgain(id)
         case "setting":
             guard let key = m["key"] as? String else { return }
-            if let b = m["value"] as? Bool, CFGetTypeID(m["value"] as CFTypeRef) == CFBooleanGetTypeID() { setPluginSetting(id, key, .bool(b)) }
-            else if let s = m["value"] as? String { setPluginSetting(id, key, .string(s)) }
+            var ok = false
+            if let b = m["value"] as? Bool, CFGetTypeID(m["value"] as CFTypeRef) == CFBooleanGetTypeID() { ok = setPluginSetting(id, key, .bool(b)) }
+            else if let s = m["value"] as? String { ok = setPluginSetting(id, key, .string(s)) }
+            if !ok { refusedMessages += 1 }
         case "source": if let v = m["value"] as? Bool { ConfigStore.shared.c.sourceChoices[id] = v }
         default: break
         }

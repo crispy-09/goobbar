@@ -61,16 +61,44 @@ final class ThemeWatcher {
         }
     }
 
-    /// Reads the file; tells `changed` when the colour moved. Cheap: the file is at most 64 KiB.
+    /// What the settings page is given (`pageState`), worked out with `current`.
+    private var page: JSON = [:]
+    private let reader = DispatchQueue(label: "dev.goob.bar.theme", qos: .utility)
+
+    /// Reads the files off the main thread; tells `changed` (on the main thread) when the colour moved.
     func check() {
-        let t = read()
+        reader.async { [weak self] in
+            guard let self else { return }
+            let t = self.read(), p = self.makePageState(t)
+            DispatchQueue.main.async {
+                self.page = p
+                if t != self.current { self.current = t; self.changed?(t) }
+            }
+        }
+    }
+    /// For the hooks: reads at once and waits (still off the main thread's own work).
+    func checkNow() {
+        let (t, p) = reader.sync { let t = read(); return (t, makePageState(t)) }
+        page = p
         if t != current { current = t; changed?(t) }
     }
 
+    /// Reads one of the shared files, at most 64 KiB: opened without following a symbolic link and without
+    /// blocking (a FIFO in its place can't hang the reader), and read only when it is a regular file.
+    static func readFile(_ url: URL, limit: Int = 65536) -> Data? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= off_t(limit) else { return nil }
+        var d = Data(count: Int(st.st_size) + 1)
+        let n = d.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+        guard n >= 0, n <= limit else { return nil }
+        return d.prefix(n)
+    }
+
     private func readJSON(_ name: String) -> JSON? {
-        guard let u = Self.folder?.appendingPathComponent(name),
-              let a = try? FileManager.default.attributesOfItem(atPath: u.path), ((a[.size] as? NSNumber)?.intValue ?? 0) <= 65536,
-              let d = try? Data(contentsOf: u) else { return nil }
+        guard let u = Self.folder?.appendingPathComponent(name), let d = Self.readFile(u) else { return nil }
         return try? JSONSerialization.jsonObject(with: d) as? JSON
     }
 
@@ -108,13 +136,28 @@ final class ThemeWatcher {
 
     /// What GoobKit's `followSuiteTheme` expects (the goobkit/theme Service's State), for the settings window,
     /// which runs GoobKit's own palette code. Read only: `locked` is set, so the page never offers to change it.
-    func pageState() -> JSON {
+    func pageState() -> JSON { page.isEmpty ? makePageState(current) : page }
+
+    /// Built on the reader queue. Only checked values reach the page: `external` is cut down to its seed and the
+    /// `#rrggbb` colours under `light` and `dark` (at most 64 roles each, names of letters and dashes).
+    private func makePageState(_ t: SuiteTheme) -> JSON {
         let file = readJSON("theme.json") ?? [:]
         let f: JSON = (file.num("version") ?? 1) > 1 ? [:] : file
         var o: JSON = ["appearance": ["system", "light", "dark"].contains(f.str("appearance") ?? "") ? f.str("appearance")! : "system",
-                       "source": current.source, "custom": Self.hex(f.str("custom")) ?? "", "tint": f.bool("tint") ?? true,
-                       "seed": current.seed ?? "", "external": NSNull(), "locked": true, "error": "", "ready": true]
-        if current.source == "external", let e = readJSON("external.json") { o["external"] = e }
+                       "source": t.source, "custom": Self.hex(f.str("custom")) ?? "", "tint": f.bool("tint") ?? true,
+                       "seed": t.seed ?? "", "external": NSNull(), "locked": true, "error": "", "ready": true]
+        if t.source == "external", let e = readJSON("external.json"), (e.num("version") ?? 1) <= 1, let seed = Self.hex(e.str("seed")) {
+            var x: JSON = ["version": 1, "seed": seed]
+            for scheme in ["light", "dark"] {
+                guard let roles = e.obj(scheme) else { continue }
+                var clean: JSON = [:]
+                for (k, v) in roles.prefix(64) where k.count <= 40 && k.range(of: "^[a-z][a-z0-9-]*$", options: .regularExpression) != nil {
+                    if let h = Self.hex(v as? String) { clean[k] = h }
+                }
+                x[scheme] = clean
+            }
+            o["external"] = x
+        }
         return o
     }
 

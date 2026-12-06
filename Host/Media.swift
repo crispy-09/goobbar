@@ -245,7 +245,7 @@ final class MediaBridge {
         if type == "levels" {
             guard m.list("bands") != nil else { return }
             // not kept (it is stale in a moment), and only for plugins that asked for `media.levels`
-            for s in PluginHost.shared.sessions where s.greeted && s.topics.contains("media.levels") {
+            for s in PluginHost.shared.sessions where s.showsLevels {
                 s.conn.sendLatest("media/\(l.id)/levels", ["type": "topic", "topic": "media", "from": l.id, "msg": m])
             }
             return
@@ -300,11 +300,12 @@ final class MediaBridge {
     /// source works out sound levels only while something shows them.
     private func topics(for l: SourceLink) -> [String] {
         var t = ["state"] + ["queue", "lyrics"].filter { l.capabilities.contains($0) }
-        let wanted = PluginHost.shared.sessions.contains { $0.greeted && $0.topics.contains("media.levels") }
+        let wanted = PluginHost.shared.sessions.contains { $0.showsLevels }
         if wanted && l.capabilities.contains("levels") { t.append("levels") }
         return t
     }
-    /// A plugin started or stopped reading `media.levels`: subscribe again where that changes what is asked for.
+    /// A plugin started or stopped reading `media.levels`, or was shown or hidden: subscribe again where that
+    /// changes what is asked for.
     func levelsInterestChanged() {
         for l in links.values where l.welcomed {
             let t = topics(for: l)

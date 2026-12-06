@@ -56,7 +56,8 @@ if command -v node >/dev/null && [[ -d ../GoobKit/node_modules/vite ]]; then nod
 cp Settings/settings.html "$NEW/Contents/Resources/settings.html"
 
 fail() { rm -rf "$NEW"; echo "build failed; $APP was left unchanged" >&2; exit 1 }
-swiftc $FLAGS $HOSTFLAGS $SHARED Host/*.swift -o "$NEW/Contents/MacOS/GoobBar" || fail
+clang -O2 -c Host/CShim/goobshm.c -o "$OUT/goobshm.o" || fail
+swiftc $FLAGS $HOSTFLAGS $SHARED Host/*.swift -import-objc-header Host/CShim/goobshm.h "$OUT/goobshm.o" -o "$NEW/Contents/MacOS/GoobBar" || fail
 swiftc $FLAGS $SHARED SDK/Swift/GoobBarPlugin.swift "$PIN" Plugins/Media/*.swift -o "$PLUG/Contents/MacOS/GoobBarMedia" || fail
 TOOLS=0
 if [[ "${RELEASE:-0}" != 1 ]]; then

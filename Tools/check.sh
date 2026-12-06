@@ -2,6 +2,7 @@
 # Tools/check.sh [build-dir]: the security and robustness checks from the review, run live against a second,
 # preview-only host with its own folder (GOOBBAR_HOME), so it can run beside the GoobBar on the Touch Bar.
 # Needs a development build (`./build.sh build/dev`). Prints PASS/FAIL per check and exits non-zero on a failure.
+# Section 4b takes the keyboard for a moment three times (a reply typed on the bar): don't type meanwhile.
 # Leaves nothing behind: the host, the test source and the probes are stopped and the folder removed.
 set -u
 cd "${0:A:h}/.."
@@ -89,7 +90,7 @@ print "== 4: ask"
 PP=$!
 if waitfor "$H/ask.log" ASKED; then
   d=$(hook dump)
-  expect "print -r -- \"\$d\" | grep -q 'askOnBar=true panelOpen=false askTitle=dev.goob.probe (not signed by a developer) asks'" "the question waits on the bar, named from the signature, without taking the keyboard"
+  expect "print -r -- \"\$d\" | grep -q 'askOnBar=true typing=false key=false front=false askLabel=\"dev.goob.probe (not signed by a developer): '" "the question waits on the bar, named from the signature, without taking the keyboard"
   sleep 1
   hook askdismiss > /dev/null
 fi
@@ -104,6 +105,44 @@ hook grant dev.goob.probe ask off > /dev/null
 sleep 0.5
 expect "hook dump | grep -q 'asking=false askOnBar=false'" "revoking the ask grant takes the question away"
 kill $PP 2>/dev/null
+hook grant dev.goob.probe ask on > /dev/null
+
+print "== 4b: a reply typed on the bar (takes the keyboard for a moment, three times)"
+state() { hook dump | grep '^takeover=' }
+replybanner() { hook takeoverforget > /dev/null; hook askforget > /dev/null; "$1" banner normal 20 hold > "$H/rp.log" 2>&1 & RP=$!; waitfor "$H/rp.log" "takeover normal: true"; sleep 0.3 }
+# a third-party plugin's own Reply button: its question still waits for the host's Reply
+replybanner "$B/GoobProbe"
+hook tap dev.goob.probe reply > /dev/null; sleep 0.8
+d=$(state)
+expect "print -r -- \"\$d\" | grep -q 'askOnBar=true typing=false key=false'" "a touch on a third-party plugin's own button doesn't move the keyboard"
+expect "[[ \"\$(hook type stolen)\" == 'not typing' ]]" "and nothing can be typed yet"
+hook askopen > /dev/null; sleep 0.7
+d=$(state)
+expect "print -r -- \"\$d\" | grep -q 'typing=true key=true front=true askLabel=\"dev.goob.probe (not signed by a developer) · '" "Reply on the bar: the line is typed on the bar under the plugin's signed name, the host's hidden window has the keyboard"
+hook key escape > /dev/null; sleep 0.4
+expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'asking=false askOnBar=false typing=false key=false'" "Escape cancels and lets go of the keyboard"
+kill $RP 2>/dev/null
+# a first-party plugin: the touch on its Reply button is the user's touch
+replybanner "$B/GoobProbeFirstParty"
+hook finger 900 > /dev/null; sleep 0.8
+expect "state | grep -q 'typing=true key=true front=true'" "a first-party plugin's Reply button goes straight to typing"
+hook type "Hello thare" > /dev/null; hook key left > /dev/null; hook key left > /dev/null; hook key delete > /dev/null; hook type e > /dev/null
+d=$(state)
+expect "print -r -- \"\$d\" | grep -q 'typed=\"Hello there\" sel=9+0'" "keys sent to the hidden window are mirrored on the bar (typing, arrows, delete)"
+hook type " and then a line long enough to run past the end of the field on the bar, word after word after word after word, until the caret would be out of sight" > /dev/null
+d=$(state)
+cx=$(print -r -- "$d" | sed -n 's/.*caretX=\([0-9]*\).*/\1/p'); sc=$(print -r -- "$d" | sed -n 's/.*scroll=\([0-9]*\).*/\1/p'); fw=$(print -r -- "$d" | sed -n 's/.* width=\([0-9]*\).*/\1/p')
+expect "(( sc > 0 && cx > 0 && cx <= fw ))" "a long line scrolls and the caret stays in view (caret at $cx of $fw, scrolled $sc)"
+hook key return > /dev/null; sleep 0.4
+expect "grep -q 'answer: 16[0-9] bytes' '$H/rp.log' && state | grep -q 'asking=false askOnBar=false typing=false key=false .* typed=\"\"'" "Return sends the text, lets go of the keyboard and keeps nothing"
+kill $RP 2>/dev/null
+replybanner "$B/GoobProbeFirstParty"
+hook finger 900 > /dev/null; sleep 0.8; hook type "not sent" > /dev/null
+hook screens lock > /dev/null; sleep 0.4
+expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'asking=false askOnBar=false typing=false key=false'" "locking the screen ends typing (cancelled)"
+hook screens unlock > /dev/null; sleep 0.4
+kill $RP 2>/dev/null
+hook grant dev.goob.probe ask off > /dev/null
 
 print "== 5: settings window"
 hook settings > /dev/null; sleep 2

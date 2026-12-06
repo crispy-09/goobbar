@@ -24,7 +24,11 @@ Screenshots from the preview window (black background setting, test data):
 
 ![A plugin taking the whole bar for a moment (the probe's banner)](docs/screenshots/preview-takeover.png)
 
-The settings window, and the panel a plugin's `ask` opens (test data; the accent is a test theme's):
+A reply being typed on the bar for a plugin's `ask` (the probe; nothing is on screen meanwhile):
+
+![A reply typed on the bar](docs/screenshots/preview-ask.png)
+
+The settings window (test data; the accent is a test theme's):
 
 ![Settings, General](docs/screenshots/settings-general.png)
 
@@ -35,8 +39,6 @@ The settings window, and the panel a plugin's `ask` opens (test data; the accent
 ![A third-party plugin's page: its settings, permissions, place on the bar, Revoke and Remove](docs/screenshots/settings-plugin-probe.png)
 
 ![A plugin waiting to be allowed, named by its signing identifier until it is](docs/screenshots/settings-plugin-waiting.png)
-
-![The ask panel: a typed reply for a plugin](docs/screenshots/ask-panel.png)
 
 ## What's here
 
@@ -91,7 +93,7 @@ build/GoobBar.app/Contents/MacOS/GoobBar      # the host; it starts the media pl
 ### Testing without a finger, and without the Touch Bar
 
 - **`GOOBBAR_PREVIEW=1` is a supported way to run GoobBar without the Touch Bar**, in development and release builds alike: the bar is shown in a borderless window on screen instead of on the Touch Bar, and the Touch Bar is never touched, so it is safe while LyricsBar runs. Touches can't reach the window; a development build can be driven with the hooks below.
-- Debug hooks, as in LyricsBar, **in development builds only** (a release build has none and ignores `SIGHUP`): write a command to `~/Library/Application Support/GoobBar/debug.cmd`, then `pkill -HUP -x GoobBar`. Output goes to `debug.out` there. `tap <plugin> <item>`, `hold …`, `drag <plugin> <item> <dx>`, `seek <plugin> <item> <fraction>`, `toast <text>`, `dump` (regions, items, frames, grants, sources, each plugin's launcher status), `stamp` (the main thread's clock, for measuring its latency), `approve|deny|revoke <id>`, `grant <id> <grant> on|off`, `startagain <id>` (what the settings window's buttons do), `clockjump` (`getState` to every source), `touch <plugin> <strip> <x1> <x2> <holdMs> <moveMs>` (a finger on the Up Next strip: down at x1, held, moved to x2, lifted), `theme` (the theme as read), `settings` (opens the settings window), `settingsjs <script>` (runs a line in the settings page, to press its controls), `answer [text]` (answers or cancels the open `ask` panel), `addplugin <path>` (adds a plugin bundle as Add Plugin… and a drop do), `removeplugin <id>` (Remove, without the confirmation), `screens sleep|wake` (what the display sleeping and waking runs, without sleeping it). `finger <x> [look]` (a tap at x points along the bar, its target found by the bar's hit test as a real touch's is; answers the plugin and item hit, or what took the touch instead), `takeoverclose` (✕ during a takeover), `takeoverforget` (forgets the pauses between takeovers). `<plugin>` may be `media`. None of this appears in the UI. `debug.cmd` and `debug.out` are the only files the hooks leave; they are test leftovers, safe to delete, and a release build never writes them. Don't send `SIGHUP` while the host is starting (see `docs/seam.md`).
+- Debug hooks, as in LyricsBar, **in development builds only** (a release build has none and ignores `SIGHUP`): write a command to `~/Library/Application Support/GoobBar/debug.cmd`, then `pkill -HUP -x GoobBar`. Output goes to `debug.out` there. `tap <plugin> <item>`, `hold …`, `drag <plugin> <item> <dx>`, `seek <plugin> <item> <fraction>`, `toast <text>`, `dump` (regions, items, frames, grants, sources, each plugin's launcher status), `stamp` (the main thread's clock, for measuring its latency), `approve|deny|revoke <id>`, `grant <id> <grant> on|off`, `startagain <id>` (what the settings window's buttons do), `clockjump` (`getState` to every source), `touch <plugin> <strip> <x1> <x2> <holdMs> <moveMs>` (a finger on the Up Next strip: down at x1, held, moved to x2, lifted), `theme` (the theme as read), `settings` (opens the settings window), `settingsjs <script>` (runs a line in the settings page, to press its controls), `answer [text]` (answers or cancels the open question outright), `askopen|askdismiss|asksend` (Reply, ✕ and send on the bar), `type <text>` and `key return|escape|delete|left|right|selectall|optreturn` (key presses into the reply line, sent through the application to the hidden window that has the keyboard), `askforget` (forgets the pauses between questions), `addplugin <path>` (adds a plugin bundle as Add Plugin… and a drop do), `removeplugin <id>` (Remove, without the confirmation), `screens sleep|wake` (what the display sleeping and waking runs, without sleeping it). `finger <x> [look]` (a tap at x points along the bar, its target found by the bar's hit test as a real touch's is; answers the plugin and item hit, or what took the touch instead), `takeoverclose` (✕ during a takeover), `takeoverforget` (forgets the pauses between takeovers). `<plugin>` may be `media`. None of this appears in the UI. `debug.cmd` and `debug.out` are the only files the hooks leave; they are test leftovers, safe to delete, and a release build never writes them. Don't send `SIGHUP` while the host is starting (see `docs/seam.md`).
 - To wait for a hook's answer, delete `debug.out` before sending and wait for it to reappear; its modification time has only one-second resolution in `stat -f %m`.
 - Touch Bar screenshot: `screencapture -b out.png`. It comes out **black while the bar is asleep** (about 75 s after the last keyboard or trackpad input).
 
@@ -193,7 +195,8 @@ On macOS 27.2.1, Apple Silicon, all three programs signed with an Apple Developm
   - fast path: `ftruncate(fd, 0)` on the shared memory fails (`EINVAL`, size unchanged), and growing it fails too; out-of-range buffers, an unknown item and garbage in `frame` are ignored; 1,373 frames in 4 s with the memory rewritten throughout by another thread: the host kept answering, every frame came back, 228 shown and 1,141 coalesced (display rate at most); with "Draw its own pictures" turned off no frame was taken and no new surface given;
   - 1,500 descriptors sent with `SCM_RIGHTS` (500 messages with one, 10 with 100): the host's open files went from 73 to 61, and it kept answering;
   - a third-party plugin: no `high` takeover (`denied`), re-asking every 2 s couldn't hold the bar past 30.1 s, `busy` for 15 s afterwards, the host's ✕ and the plugin's signed identifier drawn during its takeover, revoking `takeover` ended one in progress; no sound levels with `topic:media` (`denied`);
-  - `ask`: the question waited on the bar (panel not open) under the plugin's signed identifier; a second ask at once `busy`; ✕ on the bar answered `cancelled`; asking within 30 s after that `busy`; revoking `ask` took an open question away;
+  - `ask`: the question waited on the bar (nothing had the keyboard) under the plugin's signed identifier; a second ask at once `busy`; ✕ on the bar answered `cancelled`; asking within 30 s after that `busy`; revoking `ask` took an open question away;
+  - a reply typed on the bar: a touch on a third-party plugin's own Reply button left its question waiting (nothing could be typed); the host's Reply turned the bar into the line under the plugin's signed name with the hidden window key and GoobBar frontmost; Escape cancelled and let go of the keyboard; a first-party plugin's Reply button went straight to typing; keys sent to the hidden window were mirrored (typing, arrows, delete: "Hello there", caret at 9); a 160-byte line scrolled with the caret in view; Return sent it, the keyboard was let go and nothing typed was kept; locking the screen while typing cancelled. The first-party case was also run on the real Touch Bar (the probe's Reply found by `finger`, 16 bytes typed through the hooks and sent, `key=true front=true`, the line as in the picture above);
   - settings window: navigating the page away and a frame to another origin were refused (the page stayed `settings.html`), a setting with an undeclared key and an invalid choice were refused and nothing was stored;
   - lock screen (through the `screens lock|wake|unlock` hook): locking took the bar down and stopped the sources' levels, the display waking behind the lock didn't bring it back, unlocking did;
   - theme files: a FIFO named `theme.json` didn't hang the host, a symbolic link to 5 MB wasn't followed, and only `#rrggbb` colours from `external.json` reached the settings page;
@@ -207,7 +210,7 @@ On macOS 27.2.1, Apple Silicon, all three programs signed with an Apple Developm
 - The visualiser with real music (no real source sends `levels` yet) and word lighting with the user's library (its lyrics had no word timings).
 - Like, volume and queue edits against GoobMusic (it has none of `like`, `queueEdit` yet; by design nothing was liked or edited on the real library). `stale` and `invalid` answers to queue edits and `setLiked` were not provoked (the refetch-and-toast path is untested).
 - **Real display sleep and wake:** `pmset displaysleepnow` wasn't run, because this Mac locks the screen at once when the display sleeps and nobody could unlock it during the night (other agents were using the screen). The `screens` hook runs the same handlers; the system's notifications themselves weren't seen.
-- The ask panel typed into by hand (answered through the hook), and its Escape and click-away paths (the code path of Escape was run through the hook's cancel).
+- **A reply typed by hand on the real keyboard.** The hooks' key presses go through the application to the hidden window (`NSApp.sendEvent`), not through the window server, so they show that the window is key with GoobBar frontmost (`key=true front=true`) and that what reaches it is mirrored on the bar, not that the hardware keyboard's keys arrive (they go to the key window of the frontmost app, which is what the dump shows). Not tried at all: an input method composing (the underline, where its candidates open), paste (⌘V was left alone so the user's clipboard wasn't used; ⌘A went through the same path), a click elsewhere or ⌘Tab while typing, typing in a full-screen space, and typing while another app holds secure input (a password field).
 - The suite theme changing while running (there is no `theme.json` on this Mac; the wallpaper path was used).
 - Clicking approval, grants, revoke and Start Again by hand (driven through the debug hooks, which call the same functions).
 - A plugin signed by another developer's certificate, and a host signed with a Developer ID: only one Apple Development certificate is available, so the third-party path was tried with an ad hoc plugin.
@@ -221,7 +224,7 @@ On macOS 27.2.1, Apple Silicon, all three programs signed with an Apple Developm
 - **The visualiser needs a source that sends `levels`**; GoobBar doesn't tap the Mac's audio itself (that would need the screen and audio recording permission).
 - **One takeover at a time**; an equal priority waits (`busy`), and nothing is queued for the plugin. At most 30 s (`normal`) or 120 s (`high`, first-party only) at a stretch, then 15 s before the same plugin may again (two minutes after the user's ✕).
 - **The bar goes down while the screen is locked** and comes back on unlock; nothing of the plugins' shows on a locked Mac. There is no setting for it.
-- **The ask panel's text field has no inner padding** (a plain field with GoobKit's dark colours); fine for a line, worth a proper field later.
+- **The reply line takes no touches**: the caret is moved with the arrow keys, not by touching the text on the bar. While a reply is typed GoobBar is the active app (the app behind looks inactive until it is sent or cancelled).
 - **The settings page is one 128 KB file** (scripts and styles inlined), because a page loaded from disk in WKWebView can't load module scripts from other files.
 - **A frozen plugin takes about 30 s to be replaced** (15 s quiet before the host pings, 5 s for the answer, then the stop and restart). Its region keeps its last picture meanwhile.
 - **Limits on what plugins send** (`docs/plugin-protocol.md`, "Limits"): 64 items across all levels, 3 levels, 300 bytes of text per item, 200 runs per region, 240 messages a second. Over them content is cut, not refused; a flood is dropped and then disconnected after 2 s.
@@ -285,7 +288,6 @@ Not built, for the user to pick from:
 - Covers on the Up Next cells (the contract has `artwork` on queue items; the host would need images per cell).
 - A tap on the speaker icon to mute and unmute (the source's volume).
 - Takeover requests that wait their turn instead of `busy` (a short queue in the host), and a ✕ on a banner the user can press to give the bar back.
-- The ask panel as a GoobKit web page too (same look as the settings window; it is native now for speed of opening).
 - A per-song lyric offset (nudge ±0.1 s from the controls) when a source's timing is off.
 - Show the next lyric line dimmed after the current one when there's room (the bar is 1004 pt wide and most lines use under half).
 - A "now playing on" hint (the source's name) on the title card when more than one source is connected.

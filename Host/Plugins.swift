@@ -39,7 +39,13 @@ final class PluginSession {
     var dropped = 0, droppedOut = false
     private var topicRequestsWaiting = 0
     weak var host: PluginHost?
-    lazy var view = RegionView(emit: { [weak self] m in self?.conn.send(m) }, images: { [weak self] id in self?.image(id) })
+    /// When the host last passed this plugin a tap or a press from the user (Ask.swift: a first-party plugin's
+    /// `ask` straight after one goes to typing without a second touch).
+    private(set) var lastTouch = Date.distantPast
+    lazy var view = RegionView(emit: { [weak self] m in
+        if m.str("type") == "press" || (m.str("type") == "gesture" && m.str("kind") == "tap") { self?.lastTouch = Date() }
+        self?.conn.send(m)
+    }, images: { [weak self] id in self?.image(id) })
 
     // images (LRU by decoded bytes, Limits.imageBytesPerPlugin per plugin)
     private var images: [String: (img: NSImage, bytes: Int, used: Date)] = [:]
@@ -144,7 +150,7 @@ final class PluginSession {
         case "release": if Takeover.shared.holder === self { Takeover.shared.end("released") }
         case "ask":
             guard grants.contains("ask") else { error(m, "denied", "Not allowed to ask for text"); return }
-            AskPanel.shared.ask(from: self, m)
+            Ask.shared.ask(from: self, m)
         case "createSurface": createSurface(m)
         case "frame": frame(m)
         case "settings": declareSettings(m)
@@ -346,7 +352,7 @@ final class PluginSession {
         grants = g
         if lost.contains("surface") { dropSurfaces() }          // "Draw its own pictures" off: its pictures go
         if lost.contains("takeover"), Takeover.shared.holder === self { Takeover.shared.end("revoked") }
-        if lost.contains("ask") { AskPanel.shared.sessionEnded(self) }
+        if lost.contains("ask") { Ask.shared.sessionEnded(self) }
         topics = topics.filter { g.contains("topic:\($0.split(separator: ".").first.map(String.init) ?? $0)") }
         MediaBridge.shared.levelsInterestChanged()
         conn.send(["type": "grants", "grants": Array(g).sorted()])
@@ -616,7 +622,7 @@ final class PluginHost {
             self.sessions.removeAll { $0 === s }
             if Takeover.shared.holder === s { Takeover.shared.end("ended") }
             if self.backgroundOwner === s { self.backgroundOwner = nil; self.backgroundChanged(nil) }
-            AskPanel.shared.sessionEnded(s)
+            Ask.shared.sessionEnded(s)
             s.view.stop()
             s.dropSurfaces()
             if s.topics.contains("media.levels") { s.topics = []; MediaBridge.shared.levelsInterestChanged() }

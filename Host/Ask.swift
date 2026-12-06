@@ -1,38 +1,208 @@
-// Ask.swift: `ask`, a line of text from the user for a plugin (a quick reply to a message). The Touch Bar has no
-// keyboard, so the host first shows the question on the bar, marked as the host's and naming the plugin from its
-// signature; only when the user taps Reply does a small panel open (and take the keyboard) with the prompt and a
-// text field. Return sends the text back; Escape, clicking elsewhere, ✕ on the bar or the time running out
-// cancels. One question at a time, at most one per plugin every 10 s, and 30 s of quiet after one is turned down;
-// the panel is the host's, so a plugin never gets keystrokes it wasn't given (docs/plugin-protocol.md,
-// "Asking for text").
+// Ask.swift: `ask`, a line of text from the user for a plugin (a quick reply to a message), typed on the Touch Bar
+// itself. The host shows the question on the bar, marked as the host's and naming the plugin from its signature;
+// once the user has touched the bar for it (Reply on the question, or, for GoobBar's own plugins, the touch on
+// the plugin's button that led to the `ask`), the bar becomes a text line: the prompt, what is typed with a caret,
+// a send button and ✕. The keyboard is taken by a window of the host's that shows nothing on screen (`KeyCatcher`:
+// one clear point, no shadow), holding an ordinary text view, so the input methods, paste and the editing keys
+// all work as in any field; the bar only mirrors that text view. Return (or the send button) sends the text back;
+// Escape, ✕, another window taking the keyboard, the screen locking or the time running out cancels. One question
+// at a time, at most one per plugin every 10 s, and 30 s of quiet after one is turned down; the text view is the
+// host's, so a plugin never gets keystrokes it wasn't given (docs/plugin-protocol.md, "Asking for text").
 import AppKit
 
-/// GoobKit's dark tokens (ui/src/tokens.css) for the panel: it is drawn natively, so the values are copied here.
-private enum Dark {
-    static let surface = NSColor(srgbRed: 0x26 / 255, green: 0x26 / 255, blue: 0x28 / 255, alpha: 1)
-    static let field = NSColor(srgbRed: 0x2c / 255, green: 0x2c / 255, blue: 0x2e / 255, alpha: 1)
-    static let separator = NSColor(srgbRed: 0x38 / 255, green: 0x38 / 255, blue: 0x3a / 255, alpha: 1)
-    static let text = NSColor(srgbRed: 0xf5 / 255, green: 0xf5 / 255, blue: 0xf7 / 255, alpha: 1)
-    static let text2 = NSColor(srgbRed: 0xaa / 255, green: 0xaa / 255, blue: 0xaf / 255, alpha: 1)
+/// The window that has the keyboard while a reply is typed. Nothing of it shows: borderless, clear, one point.
+final class KeyCatcher: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
 }
 
-final class AskPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
-    static let shared = AskPanel()
-    private var panel: NSPanel?
-    private let prompt = NSTextField(labelWithString: "")
-    /// "<plugin> asks", the name from the plugin's signature, under GoobBar's own mark.
-    private let title = NSTextField(labelWithString: "")
-    private let field = NSTextField()
+/// The text view in it: what is typed lives here (and is drawn on the bar, never on screen).
+final class CatcherText: NSTextView {
+    /// Where an input method puts its candidates: by the catcher window (bottom middle of the screen, just above
+    /// the Touch Bar), since the text itself isn't on screen.
+    override func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        actualRange?.pointee = range
+        return window?.frame ?? .zero
+    }
+    override func makeTouchBar() -> NSTouchBar? { nil }
+    /// The editing keys, here rather than through the main menu so they work whichever app's menu bar is up.
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        let mods = e.modifierFlags.intersection([.command, .shift, .option, .control])
+        guard mods == .command || mods == [.command, .shift], let k = e.charactersIgnoringModifiers?.lowercased() else { return super.performKeyEquivalent(with: e) }
+        switch (k, mods.contains(.shift)) {
+        case ("v", _): pasteAsPlainText(nil)
+        case ("c", false): copy(nil)
+        case ("x", false): cut(nil)
+        case ("a", false): selectAll(nil)
+        case ("z", false): undoManager?.undo()
+        case ("z", true): undoManager?.redo()
+        default: return super.performKeyEquivalent(with: e)
+        }
+        return true
+    }
+}
+
+/// The typed text as the bar shows it: one line with a caret, scrolled so the caret stays in view; the selection
+/// highlighted, an input method's unfinished text underlined, the placeholder while it is empty.
+final class TypedLine: NSView {
+    private let caret = CALayer()
+    private var shown = NSAttributedString()
+    private var caretX: CGFloat = 0
+    private(set) var scroll: CGFloat = 0
+    private var hasCaret = true
+    var accent = NSColor.white { didSet { caret.backgroundColor = accent.cgColor } }
+    static let font = NSFont.systemFont(ofSize: 15, weight: .medium)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        caret.backgroundColor = NSColor.white.cgColor
+        caret.cornerRadius = 0.75
+        layer?.addSublayer(caret)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func hitTest(_ p: NSPoint) -> NSView? { nil }
+
+    func set(text: String, selection: NSRange, marked: NSRange, placeholder: String) {
+        // a pasted line break is shown as ⏎ (one UTF-16 unit for one, so the ranges still fit)
+        let line = text.replacingOccurrences(of: "\r\n", with: " ⏎").replacingOccurrences(of: "\n", with: "⏎").replacingOccurrences(of: "\r", with: "⏎")
+        let ns = line as NSString
+        let a = NSMutableAttributedString(string: line.isEmpty ? placeholder : line, attributes: [
+            .font: Self.font, .foregroundColor: NSColor.white.withAlphaComponent(line.isEmpty ? 0.4 : 1)])
+        func fits(_ r: NSRange) -> Bool { r.location != NSNotFound && r.length > 0 && r.location + r.length <= ns.length }
+        if !line.isEmpty {
+            if fits(marked) { a.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: marked) }
+            if fits(selection) { a.addAttribute(.backgroundColor, value: accent.withAlphaComponent(0.45), range: selection) }
+        }
+        shown = a
+        let end = line.isEmpty || selection.location == NSNotFound ? 0 : min(ns.length, selection.location + selection.length)
+        caretX = end == 0 ? 0 : ceil(a.attributedSubstring(from: NSRange(location: 0, length: end)).size().width)
+        hasCaret = selection.length == 0 || line.isEmpty
+        place()
+    }
+
+    override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); place() }
+    private func place() {
+        let w = bounds.width, textW = ceil(shown.size().width)
+        // the caret stays inside, a little away from the edges while there is more text that way
+        let margin = min(24, w / 4)
+        if caretX - scroll > w - margin { scroll = caretX - (w - margin) }
+        if caretX - scroll < margin { scroll = caretX - margin }
+        scroll = max(0, min(scroll, max(0, textW + 2 - w)))
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        caret.frame = CGRect(x: max(0, min(w - 1.5, caretX - scroll)), y: ((bounds.height - 18) / 2).rounded(), width: 1.5, height: 18)
+        caret.isHidden = !hasCaret
+        CATransaction.commit()
+        if caret.animation(forKey: "blink") == nil {
+            let b = CAKeyframeAnimation(keyPath: "opacity")
+            b.values = [1, 1, 0, 0]; b.keyTimes = [0, 0.5, 0.5, 1]; b.duration = 1.1; b.repeatCount = .infinity
+            b.calculationMode = .discrete
+            caret.add(b, forKey: "blink")
+        }
+        needsDisplay = true
+    }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); caret.removeAnimation(forKey: "blink"); place() }
+    override func draw(_ r: NSRect) {
+        let h = ceil(shown.size().height)
+        shown.draw(at: NSPoint(x: -scroll, y: ((bounds.height - h) / 2).rounded()))
+    }
+    /// For the debug dump: where the caret is drawn and how far the line is scrolled.
+    var state: String { "caretX=\(Int(caretX - scroll)) scroll=\(Int(scroll)) width=\(Int(bounds.width))" }
+}
+
+/// The host's own strip across the whole bar for a question: either the question with Reply and ✕, or the line
+/// being typed with a send button and ✕.
+final class AskBarView: NSView {
+    private let mark = NSImageView(image: bakedSymbol("text.bubble", 13) ?? NSImage())
+    private let label = NSTextField(labelWithString: "")
+    private let reply = NSButton(title: "Reply", target: Ask.shared, action: #selector(Ask.reply))
+    private let no = NSButton()
+    private let send = NSButton()
+    private let field = NSView()
+    let line = TypedLine(frame: .zero)
+    private(set) var typing = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
+        layer?.cornerRadius = 7
+        label.lineBreakMode = .byTruncatingTail
+        reply.bezelStyle = .rounded
+        no.isBordered = false; no.image = bakedSymbol("xmark", 13); no.imagePosition = .imageOnly
+        no.target = Ask.shared; no.action = #selector(Ask.dismiss)
+        send.isBordered = false; send.imagePosition = .imageOnly
+        send.target = Ask.shared; send.action = #selector(Ask.send)
+        field.wantsLayer = true
+        field.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.1).cgColor
+        field.layer?.cornerRadius = 6
+        field.addSubview(line)
+        for x in [mark, label, reply, field, send, no] { addSubview(x) }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// "<plugin>: <prompt>" with Reply and ✕.
+    func showQuestion(_ text: String) {
+        typing = false
+        label.font = .systemFont(ofSize: 14, weight: .semibold); label.textColor = .white
+        label.stringValue = text
+        place()
+    }
+    /// "<plugin> · <prompt>", the line being typed, send and ✕.
+    func showTyping(_ title: String, accent: NSColor) {
+        typing = true
+        label.font = .systemFont(ofSize: 12, weight: .medium); label.textColor = NSColor.white.withAlphaComponent(0.7)
+        label.stringValue = title
+        line.accent = accent
+        send.image = bakedSymbol("paperplane.fill", 15, accent)
+        place()
+    }
+    override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); place() }
+    private func place() {
+        let w = bounds.width
+        reply.isHidden = typing; field.isHidden = !typing; send.isHidden = !typing
+        mark.frame = NSRect(x: 8, y: 7, width: 18, height: 16)
+        no.frame = NSRect(x: w - 34, y: 0, width: 32, height: 30)
+        if typing {
+            let lw = min(ceil(label.attributedStringValue.size().width) + 8, max(60, w * 0.42))
+            label.frame = NSRect(x: 32, y: 7, width: lw, height: 16)
+            send.frame = NSRect(x: w - 34 - 44, y: 0, width: 44, height: 30)
+            field.frame = NSRect(x: 32 + lw + 8, y: 2, width: max(0, w - 34 - 44 - 4 - (32 + lw + 8)), height: 26)
+            line.frame = field.bounds.insetBy(dx: 8, dy: 0)
+        } else {
+            reply.frame = NSRect(x: w - 34 - 86, y: 1, width: 80, height: 28)
+            label.frame = NSRect(x: 32, y: 6, width: max(0, w - 32 - 128), height: 18)
+        }
+    }
+    var labelText: String { label.stringValue }
+}
+
+final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
+    static let shared = Ask()
+    enum Phase: String { case idle, onBar, typing }
+    private(set) var phase = Phase.idle
     private weak var asker: PluginSession?
     private var request: JSON = [:]
+    /// The plugin's name from its signature, and what it asks.
+    private var who = "", prompt = "", placeholder = "", initial = ""
+    private var catcher: KeyCatcher?
+    private let input = CatcherText(frame: NSRect(x: 0, y: 0, width: 400, height: 24))
     private var previousApp: NSRunningApplication?
     private var timer: Timer?
+    /// The catcher was seen to have the keyboard; from then on losing it cancels.
+    private var keyConfirmed = false
+    private var round = 0
 
     static let minInterval = 10.0, cooldown = 30.0
+    /// How long after the user's touch on one of its items a first-party plugin's `ask` goes straight to typing.
+    static let touchWindow = 1.5
     private var lastAsked: [String: Date] = [:]
     private var quietUntil: [String: Date] = [:]
-    /// The question is on the bar, waiting for the user to tap Reply (the panel isn't open yet).
-    private(set) var onBar = false
+
+    private var app: App? { NSApp.delegate as? App }
+    /// Nothing is typed into a bar that isn't there (locked, handed back, hidden).
+    private var canType: Bool { !App.isScreenLocked && (app?.presented ?? false) }
 
     func ask(from s: PluginSession, _ m: JSON) {
         let now = Date()
@@ -42,88 +212,146 @@ final class AskPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if asker != nil { finish(nil, reason: "replaced") }
         lastAsked[s.pluginId] = now
         asker = s; request = m
-        if panel == nil { make() }
-        let name = s.verifiedName
-        title.stringValue = "\(name) asks"
-        prompt.stringValue = capped(m.str("prompt") ?? "", 200)
-        field.placeholderString = capped(m.str("placeholder") ?? "", 100)
-        field.stringValue = capped(m.str("text") ?? "", 1000)
+        who = s.verifiedName
+        prompt = oneLine(capped(m.str("prompt") ?? "", 200))
+        placeholder = oneLine(capped(m.str("placeholder") ?? "", 100))
+        initial = capped(m.str("text") ?? "", 1000)
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: m.num("seconds", in: 10...300) ?? 120, repeats: false) { [weak self] _ in
             self?.finish(nil, reason: "timeout")
         }
-        // on the bar first; the keyboard is taken only when the user asks for the panel
-        onBar = true
-        PluginHost.shared.bar?.showAsk("\(name): \(prompt.stringValue)")
+        // The keyboard moves only after the user's own touch on the bar. For GoobBar's own plugins the touch on
+        // the plugin's button that led here counts (the host delivered it a moment ago); anyone else's question
+        // waits on the bar for Reply.
+        phase = .onBar
+        if isFirstParty(s.pluginId), now.timeIntervalSince(s.lastTouch) < Self.touchWindow, canType { reply() } else { show() }
+    }
+    private func oneLine(_ s: String) -> String { s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ") }
+
+    private func show() {
+        guard let bar = PluginHost.shared.bar, phase != .idle else { return }
+        if phase == .typing {
+            bar.askView.showTyping(prompt.isEmpty ? who : "\(who) · \(prompt)", accent: NSColor(hex: ThemeWatcher.shared.current.accent) ?? .white)
+            mirror()
+        } else {
+            bar.askView.showQuestion("\(who): \(prompt)")
+        }
+        bar.showAsk(true)
     }
 
-    /// The question back on the bar (after the screen was unlocked).
-    func reshow() {
-        guard let a = asker, onBar else { return }
-        PluginHost.shared.bar?.showAsk("\(a.verifiedName): \(prompt.stringValue)")
+    /// The screen locked: nothing of a question stays up, and typing ends (cancelled).
+    func screenLocked() {
+        if phase == .typing { finish(nil, reason: "cancelled") }
+        PluginHost.shared.bar?.showAsk(false)
     }
+    /// A question that was waiting is back on the bar after the screen was unlocked.
+    func screenUnlocked() { if phase == .onBar { show() } }
 
-    /// The user tapped Reply on the bar: the panel opens and takes the keyboard.
-    @objc func openPanel() {
-        guard asker != nil, let p = panel, let screen = NSScreen.main else { return }
-        onBar = false
-        PluginHost.shared.bar?.showAsk(nil)
-        let w: CGFloat = 520, h: CGFloat = 112
-        p.setFrame(NSRect(x: screen.visibleFrame.midX - w / 2, y: screen.visibleFrame.maxY - h - 40, width: w, height: h), display: true)
-        previousApp = NSWorkspace.shared.frontmostApplication
+    /// Reply on the bar (or a first-party plugin's own button a moment ago): the bar becomes the text line and the
+    /// catcher window takes the keyboard.
+    @objc func reply() {
+        guard asker != nil, phase == .onBar, canType else { return }
+        phase = .typing
+        if catcher == nil { makeCatcher() }
+        guard let c = catcher else { return }
+        input.string = initial
+        input.setSelectedRange(NSRange(location: (initial as NSString).length, length: 0))
+        input.undoManager?.removeAllActions()
+        let front = NSWorkspace.shared.frontmostApplication
+        previousApp = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
+        if let scr = NSScreen.main ?? NSScreen.screens.first {
+            c.setFrame(NSRect(x: scr.frame.midX, y: scr.visibleFrame.minY + 8, width: 1, height: 1), display: false)
+        }
+        keyConfirmed = false
+        round += 1
+        let r = round
+        show()
+        takeKeyboard()
+        // seen to have the keyboard, or asked for once more; without it nothing could be typed, so it ends
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, self.round == r, self.phase == .typing else { return }
+            if c.isKeyWindow { self.keyConfirmed = true; return }
+            self.takeKeyboard()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.round == r, self.phase == .typing else { return }
+                if c.isKeyWindow { self.keyConfirmed = true; return }
+                NSLog("GoobBar: the reply line couldn't take the keyboard")
+                self.finish(nil, reason: "cancelled")
+                PluginHost.shared.bar?.toast("Couldn't take the keyboard", symbol: "keyboard", seconds: 3)
+            }
+        }
+    }
+    private func takeKeyboard() {
+        guard let c = catcher else { return }
         NSApp.activate(ignoringOtherApps: true)
-        p.makeKeyAndOrderFront(nil)
-        p.makeFirstResponder(field)
+        c.makeKeyAndOrderFront(nil)
+        c.makeFirstResponder(input)
     }
-    /// ✕ on the bar: turned down without opening the panel.
+    /// ✕ on the bar: turned down.
     @objc func dismiss() { finish(nil, reason: "cancelled") }
+    /// The send button on the bar, and Return.
+    @objc func send() { if phase == .typing { finish(input.string, reason: nil) } }
 
-    private func make() {
-        let p = NSPanel(contentRect: .zero, styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
-        p.titlebarAppearsTransparent = true; p.titleVisibility = .hidden
-        p.standardWindowButton(.closeButton)?.isHidden = true
-        p.standardWindowButton(.miniaturizeButton)?.isHidden = true
-        p.standardWindowButton(.zoomButton)?.isHidden = true
+    private func makeCatcher() {
+        let p = KeyCatcher(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
         p.level = .floating
-        p.isMovableByWindowBackground = true
-        p.appearance = NSAppearance(named: .darkAqua)
-        p.backgroundColor = Dark.surface
-        p.delegate = self
+        p.hidesOnDeactivate = false
         p.isReleasedWhenClosed = false
-        let v = NSView()
-        prompt.font = .systemFont(ofSize: 13, weight: .semibold); prompt.textColor = Dark.text
-        prompt.lineBreakMode = .byTruncatingTail
-        field.font = .systemFont(ofSize: 13); field.textColor = Dark.text
-        field.isBordered = false; field.drawsBackground = true; field.backgroundColor = Dark.field
-        field.focusRingType = .none
-        field.wantsLayer = true; field.layer?.cornerRadius = 6; field.layer?.borderWidth = 1; field.layer?.borderColor = Dark.separator.cgColor
-        field.delegate = self
-        let hint = NSTextField(labelWithString: "Return to send, Escape to cancel. GoobBar passes on only what you send.")
-        hint.font = .systemFont(ofSize: 11); hint.textColor = Dark.text2
-        let mark = NSImageView(image: bakedSymbol("menubar.rectangle", 12, Dark.text2) ?? NSImage())
-        title.font = .systemFont(ofSize: 11, weight: .medium); title.textColor = Dark.text2
-        title.lineBreakMode = .byTruncatingTail
-        for x in [mark, title, prompt, field, hint] { x.translatesAutoresizingMaskIntoConstraints = false; v.addSubview(x) }
-        NSLayoutConstraint.activate([
-            mark.topAnchor.constraint(equalTo: v.topAnchor, constant: 12), mark.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 16),
-            title.centerYAnchor.constraint(equalTo: mark.centerYAnchor), title.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 6),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor, constant: -16),
-            prompt.topAnchor.constraint(equalTo: mark.bottomAnchor, constant: 6), prompt.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 16),
-            prompt.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -16),
-            field.topAnchor.constraint(equalTo: prompt.bottomAnchor, constant: 8), field.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 16),
-            field.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -16), field.heightAnchor.constraint(equalToConstant: 24),
-            hint.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 6), hint.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 16),
-        ])
-        p.contentView = v
-        panel = p
+        p.ignoresMouseEvents = true
+        p.isExcludedFromWindowsMenu = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        p.delegate = self
+        input.delegate = self
+        input.isRichText = false
+        input.drawsBackground = false
+        input.textColor = .clear
+        input.insertionPointColor = .clear
+        input.isContinuousSpellCheckingEnabled = false
+        input.isGrammarCheckingEnabled = false
+        input.isAutomaticSpellingCorrectionEnabled = false
+        input.isAutomaticTextCompletionEnabled = false
+        input.isAutomaticTextReplacementEnabled = false
+        input.isAutomaticQuoteSubstitutionEnabled = false
+        input.isAutomaticDashSubstitutionEnabled = false
+        input.isAutomaticLinkDetectionEnabled = false
+        input.isAutomaticDataDetectionEnabled = false
+        input.allowsUndo = true
+        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        holder.addSubview(input)
+        p.contentView = holder
+        catcher = p
     }
 
-    func control(_ c: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
-        if sel == #selector(NSResponder.insertNewline(_:)) { finish(field.stringValue, reason: nil); return true }
-        if sel == #selector(NSResponder.cancelOperation(_:)) { finish(nil, reason: "cancelled"); return true }
-        return false
+    /// The bar shows what the text view holds.
+    private func mirror() {
+        guard phase == .typing else { return }
+        PluginHost.shared.bar?.askView.line.set(text: input.string, selection: input.selectedRange(), marked: input.markedRange(), placeholder: placeholder)
     }
-    func windowDidResignKey(_ n: Notification) { if asker != nil { finish(nil, reason: "cancelled") } }
+    func textDidChange(_ n: Notification) { mirror() }
+    func textViewDidChangeSelection(_ n: Notification) { mirror() }
+    func textView(_ t: NSTextView, shouldChangeTextIn r: NSRange, replacementString s: String?) -> Bool {
+        // the answer is at most 1000 bytes: no more than that is taken
+        guard let s else { return true }
+        let old = t.string as NSString
+        let after = old.length - r.length + (s as NSString).length
+        if after <= 250 { return true }                                   // (at most 4 bytes a unit)
+        return old.replacingCharacters(in: r, with: s).utf8.count <= 1000
+    }
+    func textView(_ t: NSTextView, doCommandBy sel: Selector) -> Bool {
+        switch sel {
+        case #selector(NSResponder.insertNewline(_:)): send(); return true
+        case #selector(NSResponder.cancelOperation(_:)): finish(nil, reason: "cancelled"); return true
+        case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)): return true
+        default: return false
+        }
+    }
+    func windowDidResignKey(_ n: Notification) {
+        // the user went to another window: what they type next isn't meant for this line
+        if phase == .typing, keyConfirmed { finish(nil, reason: "cancelled") }
+    }
 
     /// The plugin went away, or lost the `ask` grant: its question goes too.
     func sessionEnded(_ s: PluginSession) {
@@ -132,7 +360,7 @@ final class AskPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         asker = nil; timer?.invalidate(); close()
     }
 
-    /// Sends the answer (or why there is none) to the plugin that asked, and closes the panel.
+    /// Sends the answer (or why there is none) to the plugin that asked, and gives the keyboard back.
     private func finish(_ text: String?, reason: String?) {
         let s = asker, m = request
         asker = nil
@@ -144,25 +372,40 @@ final class AskPanel: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         else { s.error(m, reason == "timeout" ? "timeout" : "cancelled", reason == "replaced" ? "Asked again" : reason == "timeout" ? "No answer in time" : "Cancelled") }
     }
     private func close() {
-        PluginHost.shared.bar?.showAsk(nil)
-        let wasOpen = panel?.isVisible ?? false
-        onBar = false
-        panel?.orderOut(nil)
-        guard wasOpen else { previousApp = nil; return }
+        let wasTyping = phase == .typing
+        phase = .idle
+        round += 1
+        PluginHost.shared.bar?.showAsk(false)
+        guard wasTyping else { previousApp = nil; return }
+        catcher?.orderOut(nil)
+        input.string = ""                                  // nothing typed is kept
+        input.undoManager?.removeAllActions()
         // back to whatever the user was in, unless GoobBar's own settings window is in front
         if !SettingsWindow.shared.isOpen { previousApp?.activate() }
         previousApp = nil
     }
 
     var isAsking: Bool { asker != nil }
-    var panelOpen: Bool { panel?.isVisible ?? false }
     #if GOOB_DEBUG_HOOKS
-    /// For the hooks: type into the open panel and send, or cancel.
-    func debugOpen() { openPanel() }
-    var debugTitle: String { title.stringValue }
+    /// For the hooks: what the dump says, typing through the catcher window, and answering outright.
+    var debugState: String {
+        let line = PluginHost.shared.bar?.askView
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        return "asking=\(isAsking) askOnBar=\(phase == .onBar && (PluginHost.shared.bar?.askShown ?? false)) typing=\(phase == .typing) key=\(catcher?.isKeyWindow ?? false) front=\(front) askLabel=\"\(isAsking ? line?.labelText ?? "" : "")\" typed=\"\(input.string)\" sel=\(input.selectedRange().location)+\(input.selectedRange().length) \(line?.line.state ?? "")"
+    }
+    /// A key press delivered the way the window server's are: through the application to the key window.
+    func debugKey(_ chars: String, code: UInt16, flags: NSEvent.ModifierFlags = []) -> Bool {
+        guard phase == .typing, let c = catcher, c.isKeyWindow,
+              let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                                       windowNumber: c.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                                       isARepeat: false, keyCode: code) else { return false }
+        NSApp.sendEvent(e)
+        return true
+    }
+    func debugForget() { lastAsked = [:]; quietUntil = [:] }
     func debugAnswer(_ text: String?) {
         guard asker != nil else { return }
-        if let text { field.stringValue = text; finish(text, reason: nil) } else { finish(nil, reason: "cancelled") }
+        if let text { finish(text, reason: nil) } else { finish(nil, reason: "cancelled") }
     }
     #endif
 }

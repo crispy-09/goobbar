@@ -230,7 +230,7 @@ final class GoobBarPlugin {
         request(["type": "takeover", "seconds": seconds, "priority": priority]) { done?($0.str("type") == "ok") }
     }
     func release() { send(["type": "release"]) }
-    /// A line of text from the user (a quick reply): the host shows `prompt` and a text field on screen. `done`
+    /// A line of text from the user (a quick reply): the host shows `prompt` on the bar and the reply is typed there. `done`
     /// gets the text, or nil when the user cancelled (or it timed out, or another plugin is asking).
     func ask(prompt: String, placeholder: String = "", text: String = "", seconds: Double = 120, _ done: @escaping (String?) -> Void) {
         request(["type": "ask", "prompt": prompt, "placeholder": placeholder, "text": text, "seconds": seconds], timeout: seconds + 5) { r in

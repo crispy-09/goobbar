@@ -20,14 +20,19 @@
 //   settings                     opens the settings window
 //   screens sleep|wake|lock|unlock  runs what the display sleeping and waking, or the screen locking and
 //                                unlocking, runs (lock: the host then believes the screen is locked until unlock)
-//   askopen | askdismiss         Reply or ✕ on a question shown on the bar
-//   answer [text]                answers the open `ask` panel with text (none: cancels it)
+//   askopen | askdismiss | asksend   Reply or ✕ on a question shown on the bar; the send button while typing
+//   type <text>                  types text into the reply line: key presses sent through the application to the
+//                                window that has the keyboard (not the window server: that the hardware keyboard
+//                                reaches that window is what `key=true front=true` in the dump says)
+//   key return|escape|delete|left|right|selectall|optreturn   one such key press
+//   answer [text]                answers the open question with text outright (none: cancels it)
 //   takeoverclose                ✕ on the bar during a takeover (as the user would)
 //   finger <x> [look]            a finger tap at x points from the bar's left edge, found the way a real touch is
 //                                (the bar's hit test, then up to the item that takes touches): taps that item and
 //                                answers "<plugin> <item>", or "nothing (<what was hit>)" when no item gets it;
 //                                with `look` it only answers
-//   takeoverforget               forgets the pauses plugins must take between takeovers (for the checks)
+//   takeoverforget | askforget   forgets the pauses plugins must take between takeovers, or between questions
+//                                (for the checks)
 //   settingsjs <script>          runs a line of script in the settings page, its result to debug.out
 //   touch <plugin> <item> <x1> <x2> <holdMs> <moveMs>
 //                                a finger on a strip: down at x1, still for holdMs, then to x2 over moveMs, and up
@@ -137,11 +142,26 @@ enum DebugHooks {
             default: app?.screensWoke("debug")
             }
             write("ok")
-        case "askopen": AskPanel.shared.debugOpen(); write("ok")
-        case "askdismiss": AskPanel.shared.dismiss(); write("ok")
+        case "askopen": Ask.shared.reply(); write("ok")
+        case "askdismiss": Ask.shared.dismiss(); write("ok")
+        case "asksend": Ask.shared.send(); write("ok")
+        case "type":
+            let text = c.trimmingCharacters(in: .newlines).dropFirst(5)
+            var ok = !text.isEmpty
+            for ch in text { ok = Ask.shared.debugKey(String(ch), code: ch == " " ? 49 : 0) && ok }
+            write(ok ? "ok" : "not typing")
+        case "key":
+            let fn: NSEvent.ModifierFlags = [.numericPad, .function]
+            let keys: [String: (String, UInt16, NSEvent.ModifierFlags)] = [
+                "return": ("\r", 36, []), "escape": ("\u{1b}", 53, []), "delete": ("\u{7f}", 51, []),
+                "left": (String(UnicodeScalar(NSLeftArrowFunctionKey)!), 123, fn), "right": (String(UnicodeScalar(NSRightArrowFunctionKey)!), 124, fn),
+                "selectall": ("a", 0, .command), "optreturn": ("\r", 36, .option)]
+            guard w.count > 1, let k = keys[w[1]] else { write("key return|escape|delete|left|right|selectall|optreturn"); return }
+            write(Ask.shared.debugKey(k.0, code: k.1, flags: k.2) ? "ok" : "not typing")
         case "takeoverclose": Takeover.shared.closeByUser(); write("ok")
         case "takeoverforget": Takeover.shared.debugForget(); write("ok")
-        case "answer": AskPanel.shared.debugAnswer(w.count > 1 ? w.dropFirst().joined(separator: " ") : nil); write("ok")
+        case "askforget": Ask.shared.debugForget(); write("ok")
+        case "answer": Ask.shared.debugAnswer(w.count > 1 ? w.dropFirst().joined(separator: " ") : nil); write("ok")
         case "settingsjs":
             // runs a line of script in the settings page (to click its controls without a pointer)
             SettingsWindow.shared.run(w.dropFirst().joined(separator: " ")) { r in write(r) }
@@ -198,7 +218,7 @@ enum DebugHooks {
         s += "problems=\(MediaBridge.shared.problems) refused=\(PluginHost.shared.refused.keys.sorted()) approved=\(cfg.approved.keys.sorted()) denied=\(cfg.denied)\n"
         s += "presented=\((NSApp.delegate as? App)?.presented ?? false) lockedAway=\((NSApp.delegate as? App)?.lockedAway ?? false) background=\(((NSApp.delegate as? App)?.wallpaperKey ?? "").prefix(60))\n"
         s += "login=\(SettingsWindow.loginStatus) \(SettingsWindow.shared.debugCounts)\n"
-        s += "takeover=\(Takeover.shared.holder?.pluginId ?? "none") priority=\(Takeover.shared.priority) guard=\(bar?.takeoverGuard.superview != nil) guardLabel=\(bar?.takeoverGuard.label.stringValue ?? "") asking=\(AskPanel.shared.isAsking) askOnBar=\(bar?.askShown ?? false) panelOpen=\(AskPanel.shared.panelOpen) askTitle=\(AskPanel.shared.debugTitle)\n"
+        s += "takeover=\(Takeover.shared.holder?.pluginId ?? "none") priority=\(Takeover.shared.priority) guard=\(bar?.takeoverGuard.superview != nil) guardLabel=\(bar?.takeoverGuard.label.stringValue ?? "") \(Ask.shared.debugState)\n"
         s += "folderProblem=\(MediaBridge.shared.folderProblem ?? "none") closedAtAccept=\(PluginHost.shared.closedAtAccept) sessions=\(PluginHost.shared.sessions.count)\n"
         for r in PluginHost.shared.waiting { s += "waiting \(r.signer): \(r.identifier)\(r.installed ? " (installed)" : "")\n" }
         for id in cfg.approved.keys.sorted() { s += "grants \(id)=\(grantsFor(id).sorted())\n" }

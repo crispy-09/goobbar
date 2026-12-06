@@ -229,38 +229,17 @@ final class BarView: NSView {
         }
     }
 
-    /// A plugin's question (`ask`), across the whole bar above everything: the host's own view, with Reply (opens
-    /// the panel) and ✕ (turns it down). nil takes it away.
-    private lazy var askBar: NSView = {
-        let v = NSView(); v.wantsLayer = true
-        v.layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
-        v.layer?.cornerRadius = 7
-        let label = NSTextField(labelWithString: ""); label.tag = 1
-        label.font = .systemFont(ofSize: 14, weight: .semibold); label.textColor = .white
-        label.lineBreakMode = .byTruncatingTail
-        let mark = NSImageView(image: bakedSymbol("text.bubble", 13) ?? NSImage()); mark.tag = 2
-        let reply = NSButton(title: "Reply", target: AskPanel.shared, action: #selector(AskPanel.openPanel)); reply.tag = 3
-        reply.bezelStyle = .rounded
-        let no = NSButton(); no.isBordered = false; no.image = bakedSymbol("xmark", 13); no.imagePosition = .imageOnly
-        no.target = AskPanel.shared; no.action = #selector(AskPanel.dismiss); no.tag = 4
-        for x in [mark, label, reply, no] { v.addSubview(x) }
-        return v
-    }()
-    func showAsk(_ text: String?) {
-        guard let text else { askBar.removeFromSuperview(); return }
+    /// A plugin's question (`ask`), across the whole bar above everything: the host's own view (Ask.swift), with
+    /// the question, or the reply being typed.
+    let askView = AskBarView(frame: .zero)
+    func showAsk(_ on: Bool) {
+        guard on else { askView.removeFromSuperview(); return }
         let f = NSRect(x: Self.edge, y: 0, width: bounds.width - 2 * Self.edge, height: bounds.height)
-        askBar.frame = content.convert(f, to: self)
-        let w = askBar.frame.width
-        askBar.viewWithTag(2)?.frame = NSRect(x: 8, y: 7, width: 18, height: 16)
-        askBar.viewWithTag(4)?.frame = NSRect(x: w - 34, y: 0, width: 32, height: 30)
-        askBar.viewWithTag(3)?.frame = NSRect(x: w - 34 - 86, y: 1, width: 80, height: 28)
-        if let l = askBar.viewWithTag(1) as? NSTextField {
-            l.stringValue = text.replacingOccurrences(of: "\n", with: " ")
-            l.frame = NSRect(x: 32, y: 6, width: w - 32 - 128, height: 18)
-        }
-        addSubview(askBar, positioned: .above, relativeTo: nil)
+        let g = content.convert(f, to: self)
+        if askView.frame != g { askView.frame = g }
+        if askView.superview == nil { addSubview(askView, positioned: .above, relativeTo: nil) }
     }
-    var askShown: Bool { askBar.superview != nil }
+    var askShown: Bool { askView.superview != nil }
 
     /// The system modal window is a few points wider than this view: move the content so its middle is the glass's.
     func centreOnGlass() {
@@ -508,14 +487,13 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
     private func lockAway() {
         guard presented else { return }
         handBack()
-        view.showAsk(nil)
         lockedAway = true
     }
-    func screenLocked() { lockAway() }
+    func screenLocked() { Ask.shared.screenLocked(); lockAway() }
     func screenUnlocked() {
         guard !Self.isScreenLocked else { return }
         if lockedAway { lockedAway = false; present() }
-        if AskPanel.shared.isAsking && !AskPanel.shared.panelOpen { AskPanel.shared.reshow() }
+        Ask.shared.screenUnlocked()
         MediaBridge.shared.refreshStates("screen unlocked")
     }
 

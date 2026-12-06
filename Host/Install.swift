@@ -108,8 +108,8 @@ enum PluginInstaller {
         let tmp = dir.appendingPathComponent(".adding-\(UUID().uuidString).goobplugin")
         defer { try? fm.removeItem(at: tmp) }
         do { try fm.copyItem(at: src, to: tmp) } catch { return .failure(Problem(text: "GoobBar couldn’t copy that plugin.")) }
-        guard let copy = PluginBundle.read(tmp), copy.id == p.id, Trust.file(at: tmp, satisfies: "identifier \"\(p.id)\""),
-              walk(tmp) == nil else {
+        // (the same checks as the first time, all of them: what lies in Plugins/ is what was checked)
+        guard case .success(let copy) = check(tmp, bundled: bundled), copy.id == p.id, walk(tmp) == nil else {
             return .failure(Problem(text: "The copy of that plugin didn’t check out; it wasn’t added."))
         }
         let final = dir.appendingPathComponent("\(p.id).goobplugin")

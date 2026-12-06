@@ -21,6 +21,16 @@ enum Limits {
                                                      byteBurst: 8_388_608, disconnectAfter: 2)
     /// Media requests (`topicRequest`) a plugin may have waiting at once.
     static let topicRequestsInFlight = 16
+    /// Topic requests a plugin may make (a second, at once) and reply bytes it may be sent (a second, at once):
+    /// over either it gets `busy` until the budget refills.
+    static let topicRequestsPerSecond = 20.0, topicRequestBurst = 40.0
+    static let topicReplyBytesPerSecond = 2.0 * 1_048_576, topicReplyByteBurst = 4.0 * 1_048_576
+    /// Images: at most this many pixels a side (checked in the file's header, before anything is decoded), and
+    /// this many decoded bytes kept per plugin (least recently used out first).
+    static let imageSide = 1024
+    static let imageBytesPerPlugin = 16 << 20
+    /// Decodes waiting per plugin; more get `busy`.
+    static let imageDecodesWaiting = 4
     /// Biggest symbol or button glyph, in points.
     static let symbolSize = 24.0
 }
@@ -165,8 +175,10 @@ enum SourceCleaner {
         return m
     }
 
+    /// Clamps a number into range. `null` is kept as `null` (the contract gives it a meaning: `duration: null` for a
+    /// live stream, `current: null` when nothing in the queue plays); any other non-number is taken out.
     private static func clamp(_ j: inout JSON, _ k: String, _ r: ClosedRange<Double>) {
-        if j[k] != nil { j[k] = j.num(k, in: r) }
+        if j[k] != nil, !(j[k] is NSNull) { j[k] = j.num(k, in: r) }
     }
     private static func cut(_ j: inout JSON, _ k: String, _ n: Int) {
         if j[k] != nil { j[k] = j.str(k).map { capped($0, n) } }
@@ -211,12 +223,21 @@ enum SourceCleaner {
         cut(&m, "credit", 100)
         m["lines"] = m.objs("lines").prefix(1000).map { l -> JSON in
             var l = l
-            let text = capped(l.str("text") ?? "", 300)
+            let original = l.str("text") ?? ""
+            let text = capped(original, 300)
             l["text"] = text
             clamp(&l, "t", 0...Limits.seconds)
             clamp(&l, "end", 0...Limits.seconds)
+            // words that don't add up to the line as sent are invalid (the contract: ignore them); checked before
+            // anything is cut, so that cutting can't make them look valid
+            let raw = l["words"] as? [Any]
+            let rawWords = l.objs("words")
+            if l["words"] != nil, raw == nil || rawWords.count != raw!.count || rawWords.contains(where: { $0.str("text") == nil })
+                || rawWords.map({ $0.str("text")! }).joined() != original {
+                l["words"] = nil
+            }
             if l["words"] != nil {
-                // the words must still add up to the (cut) line, or a consumer ignores them
+                // the words must still add up to the (cut) line
                 var left = text.utf8.count
                 var words: [JSON] = []
                 for var w in l.objs("words") {

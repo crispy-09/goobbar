@@ -311,6 +311,28 @@ expect "strip | grep -q '^strip=more,brightness,volume,library,probe expanded=fa
 kill $SP 2>/dev/null; sleep 0.8
 expect "strip | grep -q '^strip=more,brightness,volume,library expanded'" "and it goes with the plugin"
 
+print "== 15: the strip over the media plugin: the visualiser under it, ‹ narrowing the region without squeezing anything"
+dmp() { hook dump }
+expect "dmp | grep -q '^  surface viz frame=(-6.0, 0.0, 1000.0, 30.0)'" "the visualiser behind the line spans the whole bar, under the strip"
+expect "[[ \"\$(hook finger 985 look)\" == 'strip library' && \"\$(hook finger 933 look)\" != dev.goob.bar.media* ]]" "the strip's buttons and the gaps between them take the touches there, not the picture beneath"
+hook tap media art > /dev/null; sleep 0.4
+d=$(dmp)
+expect "! print -r -- \"\$d\" | grep -qE '^  group vol|^    button speed'" "the player's volume and speed are off in the controls by default"
+hook set media controlsVolume true > /dev/null; hook set media controlsSpeed true > /dev/null; hook tap media art > /dev/null; hook tap media art > /dev/null; sleep 0.4
+d=$(dmp)
+expect "print -r -- \"\$d\" | grep -q '^  group vol' && print -r -- \"\$d\" | grep -q '^    button speed'" "switched on, they are there"
+hook strip tap more > /dev/null
+expect "[[ \"\$(hook finger 778 look)\" == 'strip siri' ]]" "a touch right after ‹ opened, mid-animation, lands on the button that is coming"
+sleep 0.5
+d=$(dmp)
+expect "! print -r -- \"\$d\" | grep -q '^  group vol' && print -r -- \"\$d\" | grep -q '^    button upnext frame=([0-9.]*, 0.0, 44.0, 30.0)'" "with ‹ open the controls leave out the player's volume rather than squeeze the buttons"
+expect "! print -r -- \"\$d\" | grep -E '^ +button ' | grep -vqE 'frame=\([0-9.]+, 0.0, (44|52)\.0, 30\.0\)'" "every button keeps its width"
+hook strip tap more > /dev/null; hook tap media art > /dev/null; sleep 0.5
+hook strip tap more > /dev/null; sleep 0.5
+expect "dmp | grep -qE '^  text line .* label=\(0\.0, '" "with ‹ open the centred line starts at its item's left edge"
+hook strip tap more > /dev/null; sleep 0.3
+hook set media controlsVolume false > /dev/null; hook set media controlsSpeed false > /dev/null
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

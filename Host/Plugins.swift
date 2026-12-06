@@ -34,7 +34,7 @@ final class PluginSession {
     var topics: Set<String> = []
     var lastHeard = Date()
     var connectedAt = Date()
-    var sentSize: (CGFloat, Bool)?
+    var sentSize: (CGFloat, Bool, CGFloat)?
     /// Messages dropped for going over the rate limit (Limits.pluginRate), and whether that ended the connection.
     var dropped = 0, droppedOut = false
     private var topicRequestsWaiting = 0
@@ -160,7 +160,7 @@ final class PluginSession {
                 guard let id = b.str("id"), let sym = b.str("symbol"), !id.isEmpty, !sym.isEmpty else { return nil }
                 return (capped(id, 32), capped(sym, 64))
             }
-            host?.bar?.layoutRegions()
+            Motion.animating { host?.bar?.layoutRegions() }       // the strip widens or narrows, gliding
             reply(m, ["type": "ok"])
         case "takeover": takeover(m)
         case "release": if Takeover.shared.holder === self { Takeover.shared.end("released") }
@@ -474,10 +474,13 @@ final class PluginSession {
         return pluginId + (identity.team.map { " (team \($0))" } ?? " (not signed by a developer)")
     }
 
-    func sendSize(width: CGFloat, shown: Bool) {
-        if let s = sentSize, s.0 == width, s.1 == shown { return }
-        sentSize = (width, shown)
-        conn.send(["type": "size", "width": Double(width), "height": 30, "shown": shown])
+    /// `behind`: how wide a `place: "behind"` surface is drawn (wider than the region when it reaches under the
+    /// strip; RegionView.underlay).
+    func sendSize(width: CGFloat, shown: Bool, behind: CGFloat? = nil) {
+        let b = behind ?? width
+        if let s = sentSize, s.0 == width, s.1 == shown, s.2 == b { return }
+        sentSize = (width, shown, b)
+        conn.send(["type": "size", "width": Double(width), "height": 30, "shown": shown, "behindWidth": Double(b)])
     }
 }
 
@@ -1011,7 +1014,7 @@ final class Takeover {
         holder = s; priority = pri; startedAt = now
         arm(seconds)
         PluginHost.shared.bar?.addRegion(s.view)
-        PluginHost.shared.bar?.layoutRegions()
+        Motion.animating { PluginHost.shared.bar?.layoutRegions() }      // the banner fades in over the bar
         return .given(seconds)
     }
     private func arm(_ secs: Double) {
@@ -1027,7 +1030,7 @@ final class Takeover {
             cooldownUntil[h.pluginId] = Date() + (reason == "user" ? Self.userCooldown : Self.cooldown)
         }
         holder = nil; priority = 0
-        PluginHost.shared.bar?.layoutRegions()
+        Motion.animating { PluginHost.shared.bar?.layoutRegions() }      // and fades out again
     }
     @objc func closeByUser() { end("user") }
     #if GOOB_DEBUG_HOOKS

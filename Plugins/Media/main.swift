@@ -420,7 +420,8 @@ func describe() -> [JSON] {
     }
     if viz == "behind", s.capabilities.contains("levels") {
         // one pixel a point across (the bars are whole points wide anyway), two down: half the bytes of a full frame
-        items.insert(["kind": "surface", "id": "viz", "place": "behind", "pixelWidth": Int(regionWidth), "pixelHeight": 60], at: 0)
+        // as wide as the host draws it: for this plugin the whole bar, under the strip too (`behindWidth`)
+        items.insert(["kind": "surface", "id": "viz", "place": "behind", "pixelWidth": Int(behindWidth), "pixelHeight": 60], at: 0)
     }
     return items
 }
@@ -735,7 +736,15 @@ plugin.onTheme = { t in
     if let a = t.str("accent") { themeAccent = a }
     refresh()
 }
-plugin.onSize = { w, shown in regionWidth = w; visible = shown; Visualiser.shared.reset(); refresh() }
+/// How wide the visualiser behind the line is drawn: the region, or (the host lets its own plugins) the whole bar.
+var behindWidth = 988.0
+plugin.onSize = { w, shown in
+    // the surface is made again only when its width changes: ‹ opening narrows the region but not the bar
+    let b = max(1, min(2000, plugin.behindWidth))
+    if b != behindWidth || shown != visible { behindWidth = b; Visualiser.shared.reset() }
+    regionWidth = w; visible = shown
+    refresh()
+}
 /// Sound levels only while a visualiser is on and the bar is seen (not while the display sleeps or another app
 /// has the bar), so the source stops sending them.
 func syncTopics() {
@@ -772,7 +781,7 @@ final class Visualiser {
     private var item: (id: String, w: Int, h: Int, bars: Int)? {
         guard mode == .line, let s = sources[shownId ?? ""], s.capabilities.contains("levels"), s.track != nil else { return nil }
         switch pick("visualiser") {
-        case "behind": return ("viz", Int(regionWidth), 60, 48)
+        case "behind": return ("viz", Int(behindWidth), 60, 48)
         case "compact": return ("vizc", 60, 44, 5)
         default: return nil
         }

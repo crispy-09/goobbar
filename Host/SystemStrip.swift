@@ -5,7 +5,11 @@
 // seconds) or off (settings, General). Brightness, volume and keyboard brightness: a tap opens a slider in the
 // strip's place (✕, an icon that mutes / dims / turns the light off, the slider; it closes by itself), and a
 // finger slid across the button changes the level at once, with the figure as a toast. LyricsBar's sizes: buttons
-// 52 points wide and 10 apart, ‹ 34, 14-point symbols in one colour. docs/plugin-protocol.md, "The strip".
+// 52 points wide and 10 apart, ‹ 34, 14-point symbols in one colour, with nothing behind them (a press dims the
+// symbol). Opening and closing glide (Motion.swift): buttons that come fade and slide out of ‹, buttons that go
+// fade, the rest move to their places, and the plugins' regions give up or take back the width. The strip is drawn
+// over the regions, so a first-party plugin's picture behind its row (the visualiser) can reach under it.
+// docs/plugin-protocol.md, "The strip".
 import AppKit
 
 /// One of the strip's buttons: a symbol; a tap, and (for the levels) a slide across it.
@@ -18,6 +22,8 @@ final class StripButton: NSView {
     private(set) var symbol = ""
     private var startX: CGFloat = 0, lastX: CGFloat = 0
     private var sliding = false
+    /// On its way out (fading): takes no touches.
+    var gone = false
 
     init(id: String, symbol: String, size: CGFloat = 14, weight: NSFont.Weight = .semibold) {
         self.id = id
@@ -25,19 +31,21 @@ final class StripButton: NSView {
         wantsLayer = true
         allowedTouchTypes = [.direct]
         image.imageScaling = .scaleNone
+        image.wantsLayer = true
         addSubview(image)
         set(symbol, size: size, weight: weight)
     }
     required init?(coder: NSCoder) { fatalError() }
     func set(_ name: String, size: CGFloat = 14, weight: NSFont.Weight = .semibold) {
         guard name != symbol else { return }
-        image.wantsLayer = true
         symbol = name
         image.image = bakedSymbol(name, size, .white, weight: weight) ?? bakedSymbol("questionmark", size)
     }
     override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); image.frame = bounds }
-    override func hitTest(_ p: NSPoint) -> NSView? { super.hitTest(p) == nil ? nil : self }
+    override func hitTest(_ p: NSPoint) -> NSView? { gone || super.hitTest(p) == nil ? nil : self }
 
+    /// Pressed: the symbol dims at once (nothing is drawn behind it), and comes back over a moment.
+    private(set) var pressed = false
     private func lit(_ on: Bool) {
         pressed = on
         if on { image.alphaValue = 0.4 }
@@ -45,8 +53,6 @@ final class StripButton: NSView {
     }
     override func touchesBegan(with event: NSEvent) {
         guard let t = event.touches(matching: .began, in: self).first else { return }
-    /// Pressed: the symbol dims at once (nothing is drawn behind it), and comes back over a moment.
-    private(set) var pressed = false
         startX = t.location(in: self).x; lastX = startX; sliding = false
         lit(true)
     }
@@ -67,6 +73,9 @@ final class StripSlider: NSView {
     var onChange: ((Double) -> Void)?
     var accent = NSColor.white { didSet { needsDisplay = true } }
     private var dragging = false { didSet { needsDisplay = true } }
+    /// On its way out (fading): takes no touches.
+    var gone = false
+    override func hitTest(_ p: NSPoint) -> NSView? { gone ? nil : super.hitTest(p) }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -185,19 +194,49 @@ final class SystemStrip: NSView {
             }
             for k in plugins.keys where !keep.contains(k) { plugins[k]?.removeFromSuperview(); plugins[k] = nil }
         }
-        for v in shown where !views.contains(where: { $0 === v }) { v.removeFromSuperview() }
         let spacing: CGFloat = panel == .none ? Self.gap : 4
-        var x = panel == .none ? Self.inset : 2
+        let start: CGFloat = panel == .none ? Self.inset : 2
+        wanted = views.isEmpty ? 0 : start + widths.reduce(0, +) + spacing * CGFloat(views.count - 1) + (panel == .none ? Self.inset : 12)
+        // the strip keeps the bar's right end, so a wider strip starts further left. The bar gives it its new frame
+        // at once (BarView.layoutRegions; touches go where things are going), and what is in it is moved by the
+        // same amount the other way, so nothing jumps: each part then glides from where it was drawn.
+        let shift = frame.width > 0 && !isHidden ? (frame.maxX - wanted) - frame.minX : 0
+        // what goes fades out where it is (and takes no touches meanwhile); what comes fades in, out of ‹ when ‹
+        // opened; what stays moves to its place (gliding while Motion.active: laid out after the user's touch)
+        for v in subviews where !views.contains(where: { $0 === v }) {
+            if shift != 0 { CATransaction.begin(); CATransaction.setDisableActions(true); v.setFrameOrigin(NSPoint(x: v.frame.minX - shift, y: v.frame.minY)); CATransaction.commit() }
+            guard shown.contains(where: { $0 === v }) else { continue }       // already going
+            (v as? StripButton)?.gone = true
+            (v as? StripSlider)?.gone = true
+            Motion.fadeOut(v) { [weak self, weak v] in
+                guard let self, let v, !self.shown.contains(where: { $0 === v }) else { return }
+                v.removeFromSuperview(); Motion.reset(v)
+            }
+        }
+        var x = start
+        let fresh = shown.isEmpty || isHidden
         for (v, w) in zip(views, widths) {
-            if v.superview !== self { addSubview(v) }
             let f = NSRect(x: x, y: 0, width: w, height: barSize.height)
-            if v.frame != f { v.frame = f }
+            let coming = !shown.contains { $0 === v } || (v as? StripButton)?.gone == true || (v as? StripSlider)?.gone == true
+            (v as? StripButton)?.gone = false
+            (v as? StripSlider)?.gone = false
+            if v.superview !== self { addSubview(v) }
+            if coming {
+                v.frame = f
+                // out of ‹ (from its side) when ‹ opened; otherwise just fading in
+                if !fresh { Motion.fadeIn(v, from: expanded && panel == .none && v !== more && Self.place((v as? StripButton)?.id ?? "") == "more" ? -24 : 0) }
+                else { Motion.reset(v) }
+            } else {
+                Motion.setFrame(v, f, shift: -shift)
+            }
             x += w + spacing
         }
         shown = views
-        wanted = views.isEmpty ? 0 : x - spacing + (panel == .none ? Self.inset : 12)
     }
-    private func changed() { bar?.layoutRegions() }
+    /// ‹ is open or a slider is up: the strip is wider than usual for a moment.
+    var open: Bool { expanded || panel != .none }
+    /// The strip changed after a touch (or its timer): the bar is laid out again, gliding.
+    private func changed() { Motion.animating { bar?.layoutRegions() } }
 
     private func arm(_ run: @escaping () -> Void) {
         timer?.invalidate()

@@ -96,7 +96,7 @@ final class BarView: NSView {
     func addRegion(_ r: RegionView) {
         guard !regions.contains(where: { $0 === r }) else { return }
         regions.append(r)
-        content.addSubview(r)
+        content.addSubview(r, positioned: .below, relativeTo: strip)     // the strip is drawn over the regions
     }
 
     /// The user's order first, then the order they connected in.
@@ -117,6 +117,25 @@ final class BarView: NSView {
         layoutRegions()
     }
 
+    /// Shows or hides a plugin's region. While a change the user caused is laid out (Motion.active) it fades: in
+    /// at once taking touches, out no longer taking any.
+    private func setShown(_ v: RegionView, _ on: Bool) {
+        if on {
+            guard v.isHidden || v.fading else { return }
+            let fade = Motion.active || v.fading
+            v.isHidden = false; v.fading = false
+            if fade { Motion.fadeIn(v) } else { Motion.reset(v) }
+        } else {
+            guard !v.isHidden, !v.fading else { return }
+            guard Motion.active, v.superview != nil else { v.isHidden = true; return }
+            v.fading = true
+            Motion.fadeOut(v) { [weak v] in
+                guard let v, v.fading else { return }
+                v.fading = false; v.isHidden = true; Motion.reset(v)
+            }
+        }
+    }
+
     /// Shares the width among the plugins (docs/plugin-protocol.md, "How the width is shared").
     func layoutRegions() {
         regions.removeAll { $0.superview == nil }
@@ -129,24 +148,33 @@ final class BarView: NSView {
             strip.isHidden = true
             let gw = takeoverGuard.show(for: t)
             takeoverGuard.frame = NSRect(x: Self.edge, y: 0, width: gw, height: barSize.height)
-            content.addSubview(takeoverGuard, positioned: .above, relativeTo: nil)
+            if takeoverGuard.superview == nil {
+                content.addSubview(takeoverGuard, positioned: .above, relativeTo: nil)
+                if Motion.active { Motion.fadeIn(takeoverGuard) }
+            }
             let f = NSRect(x: Self.edge + gw + Self.between, y: 0, width: avail - gw - Self.between, height: barSize.height)
             // (every other plugin, also one without a region whose banner this takeover took the bar from)
-            for s in PluginHost.shared.sessions where s.greeted && s !== t { s.view.isHidden = true; s.sendSize(width: 0, shown: false) }
-            if t.view.frame != f { t.view.frame = f }
-            t.view.isHidden = false
+            for s in PluginHost.shared.sessions where s.greeted && s !== t { setShown(s.view, false); s.sendSize(width: 0, shown: false) }
+            let wasHidden = t.view.isHidden || t.view.fading
+            t.view.underlay = (0, 0)
+            t.view.narrowed = false
+            if wasHidden { t.view.frame = f } else { Motion.setFrame(t.view, f) }
+            setShown(t.view, true)
             t.sendSize(width: f.width, shown: true)
             MediaBridge.shared.levelsInterestChanged()
             return
         }
         takeoverGuard.removeFromSuperview()
         // the strip of buttons keeps the right end; the plugins share what is left of it
+        let stripWasHidden = strip.isHidden
         strip.rebuild()
         let sw = strip.wanted
         strip.isHidden = sw <= 0
         if sw > 0 {
             let f = NSRect(x: Self.edge + avail - sw, y: 0, width: sw, height: barSize.height)
-            if strip.frame != f { strip.frame = f }
+            // at once: what is in it glides (SystemStrip.rebuild)
+            strip.frame = f
+            if stripWasHidden && Motion.active { Motion.fadeIn(strip) }
             avail -= sw + Self.between
         }
         var shown = ordered
@@ -176,22 +204,33 @@ final class BarView: NSView {
             }
             growing = growing.filter { width[ObjectIdentifier($0)]! < $0.region!.max - 0.5 }
         }
+        // GoobBar's own plugins may draw a `behind` surface past their region: the first one shown out to the bar's
+        // left edge, the last one out to its right edge, under the strip (drawn over it) and the margins. The row,
+        // and every touch, stays inside the region. (docs/plugin-protocol.md, "Behind the strip")
+        let placedIds = ordered.filter { width[ObjectIdentifier($0)] != nil }
+        let barRight = content.bounds.width > 0 ? content.bounds.width : barSize.width
         var x = Self.edge
         for s in ordered {
             if let w = width[ObjectIdentifier(s)] {
                 let f = NSRect(x: x, y: 0, width: CGFloat(w).rounded(), height: barSize.height)
-                if s.view.frame != f { s.view.frame = f }
-                s.view.isHidden = false
-                s.sendSize(width: f.width, shown: true)
+                let first = isFirstParty(s.pluginId)
+                let ul: CGFloat = first && s === placedIds.first ? f.minX : 0
+                let ur: CGFloat = first && s === placedIds.last ? max(0, barRight - f.maxX) : 0
+                let wasHidden = s.view.isHidden || s.view.fading
+                s.view.underlay = (ul, ur)
+                s.view.narrowed = strip.open
+                if wasHidden { s.view.frame = f } else { Motion.setFrame(s.view, f) }
+                setShown(s.view, true)
+                s.sendSize(width: f.width, shown: true, behind: f.width + ul + ur)
                 x += f.width + Self.between
             } else {
-                s.view.isHidden = true
+                setShown(s.view, false)
                 s.sendSize(width: 0, shown: false)
             }
         }
         // a plugin with no region of its own (one that only takes the bar over now and then) is hidden again
         for s in PluginHost.shared.sessions where s.greeted && s.region == nil {
-            s.view.isHidden = true
+            setShown(s.view, false)
             s.sendSize(width: 0, shown: false)
         }
         MediaBridge.shared.levelsInterestChanged()
@@ -199,7 +238,7 @@ final class BarView: NSView {
 
     /// The widest region that is shown (toasts take its place for a while).
     var mainRegion: RegionView? {
-        PluginHost.shared.sessions.filter { $0.greeted && !$0.view.isHidden && $0.view.superview != nil }
+        PluginHost.shared.sessions.filter { $0.greeted && !$0.view.isHidden && !$0.view.fading && $0.view.superview != nil }
             .max { $0.view.frame.width < $1.view.frame.width }?.view
     }
     private weak var underToast: RegionView?

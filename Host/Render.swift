@@ -86,6 +86,10 @@ class ItemView: NSView {
         self.id = id; self.kind = kind
         super.init(frame: .zero)
         wantsLayer = true
+        // what an item draws stays inside it: the region beside the strip doesn't clip (its picture behind the row
+        // reaches under the strip, RegionView.underlay), so each item clips itself; and an item the row had no room
+        // for has no width, so it shows nothing (ItemList.layoutRow)
+        layer?.masksToBounds = true
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -108,7 +112,11 @@ class ItemView: NSView {
     var hasRunningClock: Bool { false }
     func tick() {}
     override func layout() { super.layout(); place() }
-    override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); place() }
+    override func setFrameSize(_ s: NSSize) {
+        super.setFrameSize(s)
+        place()
+    }
+    override func hitTest(_ p: NSPoint) -> NSView? { bounds.width < 1 ? nil : super.hitTest(p) }
     func place() {}
 
     // gestures: tap, hold, drag, raw (the same thresholds as LyricsBar)
@@ -265,7 +273,7 @@ final class TextItem: ItemView {
 
     func attributed(litUpTo n: Int?, runs given: [JSON]? = nil) -> NSAttributedString {
         let p = NSMutableParagraphStyle()
-        p.alignment = spec.str("align") == "center" ? .center : .left
+        p.alignment = .left           // the label is as wide as the text; place() puts it where it goes
         p.lineBreakMode = .byTruncatingTail
         let dim = CGFloat(spec.num("dimAlpha", in: 0...1) ?? 0.4)
         let a = NSMutableAttributedString()
@@ -311,18 +319,26 @@ final class TextItem: ItemView {
     }
 
     /// Centred text is centred on the glass (as LyricsBar's lyric is) when it fits there, else as close as it can be
-    /// within the item; left-aligned text starts at the item's edge.
+    /// within the item; left-aligned text starts at the item's edge. While the strip beside the region is open (‹ or
+    /// a slider: RegionView.narrowed) centred text starts at the item's left edge too, so the line stays by the
+    /// cover rather than being pushed against the strip, and is cut short at the right as any line is.
+    var centred: Bool {
+        guard spec.str("align") == "center" else { return false }
+        var v: NSView? = superview
+        while let c = v, !(c is RegionView) { v = c.superview }
+        return !((v as? RegionView)?.narrowed ?? false)
+    }
     override func place() {
         let h = ceil(label.intrinsicContentSize.height)
         var x: CGFloat = 0, w = bounds.width
-        if spec.str("align") == "center", let win = window {
+        if centred, let win = window {
             let textW = min(bounds.width, measure(label.attributedStringValue))
             let mid = convert(NSPoint(x: win.frame.width / 2, y: 0), from: nil).x
             x = max(0, min(bounds.width - textW, (mid - textW / 2).rounded()))
             w = textW
         }
         let f = NSRect(x: x, y: ((bounds.height - h) / 2).rounded(), width: w, height: h)
-        if label.frame != f { label.frame = f }
+        if label.frame != f { Motion.setFrame(label, f) }
     }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); place() }
 
@@ -359,7 +375,7 @@ final class TextItem: ItemView {
     }
     /// Where text of width `w` rests in this item: centred on the glass, or at the left edge.
     private func restX(_ w: CGFloat) -> CGFloat {
-        guard spec.str("align") == "center", let win = window else { return 0 }
+        guard centred, let win = window else { return 0 }
         let mid = convert(NSPoint(x: win.frame.width / 2, y: 0), from: nil).x
         return max(0, min(bounds.width - w, (mid - w / 2).rounded()))
     }
@@ -374,7 +390,7 @@ final class TextItem: ItemView {
         guard let sw = swipeSpec else { return }
         swiping = true
         if let f = finishSwipe { finishSwipe = nil; f() }
-        layer?.masksToBounds = true
+        layer?.masksToBounds = true          // (always so: ItemView clips)
         label.layer?.removeAnimation(forKey: "text")
         restore = nil
         let cur = sw.objs("current")
@@ -398,7 +414,7 @@ final class TextItem: ItemView {
     private func placeLabel(width: CGFloat) {
         let h = ceil(label.intrinsicContentSize.height)
         let w = min(bounds.width, width)
-        label.frame = NSRect(x: spec.str("align") == "center" ? restX(w) : 0, y: ((bounds.height - h) / 2).rounded(), width: w, height: h)
+        label.frame = NSRect(x: restX(w), y: ((bounds.height - h) / 2).rounded(), width: w, height: h)
     }
 
     override func dragMoved(_ dx: CGFloat) {
@@ -477,7 +493,7 @@ final class TextItem: ItemView {
                 self.placeLabel(width: self.measure(landedText))
                 self.label.alphaValue = 1
                 self.preview.isHidden = true
-                self.layer?.masksToBounds = false
+                // (the line stays clipped to its item: ItemView)
                 CATransaction.commit()
                 self.settling = false
                 // held until the plugin's text changes (an icon, ↶ ⏮ ⏭, never equals it), at most 4 s; if what it
@@ -520,7 +536,7 @@ final class TextItem: ItemView {
         }, completionHandler: { [weak self] in
             guard let self, !self.swiping else { return }
             self.preview.isHidden = true
-            self.layer?.masksToBounds = false
+            // (still clipped to its item)
             // back to what the line showed (or what the plugin sent meanwhile)
             if self.restore != nil || self.changedMeanwhile { self.showSpec(fade: true) }
             self.restore = nil; self.changedMeanwhile = false
@@ -582,11 +598,17 @@ final class ImageItem: ItemView {
     override func touchUp(inside: Bool) { image.alphaValue = 1 }
 }
 
+/// A button is its symbol or its text alone, in one colour, with nothing behind it (no plate, whatever `style`
+/// says): it dims while pressed, and `selected` draws it in the theme's accent. The touch target is the item's
+/// whole frame, as before.
 final class ButtonItem: ItemView {
     let image = NSImageView()
     let title = NSTextField(labelWithString: "")
     let subtitle = NSTextField(labelWithString: "")
     var enabled: Bool { spec.bool("enabled") ?? true }
+    /// The colour of a selected button's text (and of a symbol without a colour of its own): the theme's accent.
+    static var accent: NSColor { NSColor(hex: ThemeWatcher.shared.current.accent) ?? .white }
+    private var content: [NSView] { [image, title, subtitle] }
     override init(id: String, kind: String) {
         super.init(id: id, kind: kind)
         image.imageScaling = .scaleNone
@@ -597,9 +619,6 @@ final class ButtonItem: ItemView {
     }
     required init?(coder: NSCoder) { fatalError() }
     override var touchable: Bool { true }
-/// A button is its symbol or its text alone, in one colour, with nothing behind it (no plate, whatever `style`
-/// says): it dims while pressed, and `selected` draws it in the theme's accent. The touch target is the item's
-/// whole frame, as before.
     override func apply(_ spec: JSON, old: JSON) {
         super.apply(spec, old: old)
         let selected = spec.bool("selected") == true
@@ -607,9 +626,6 @@ final class ButtonItem: ItemView {
         let color = base.withAlphaComponent(enabled ? 1 : 0.35)
         // a symbol may take one colour of its own (the accent for "on", as the suite does)
         let symbolColor = (NSColor(hex: spec.str("color")) ?? base).withAlphaComponent(enabled ? 1 : 0.35)
-    /// The colour of a selected button's text (and of a symbol without a colour of its own): the theme's accent.
-    static var accent: NSColor { NSColor(hex: ThemeWatcher.shared.current.accent) ?? .white }
-    private var content: [NSView] { [image, title, subtitle] }
         let centred = NSMutableParagraphStyle(); centred.alignment = .center; centred.lineBreakMode = .byTruncatingTail
         if let s = spec.str("symbol") {
             image.image = bakedSymbol(s, CGFloat(spec.num("size", in: 6...Limits.symbolSize) ?? 15), symbolColor)
@@ -646,6 +662,8 @@ final class ButtonItem: ItemView {
             subtitle.frame = NSRect(x: 6, y: top - h - sh + 4, width: max(0, bounds.width - 12), height: sh)
         }
     }
+    /// Pressed: the glyph or text dims at once, and comes back over a moment.
+    private(set) var pressed = false
     override func touchDown() {
         guard enabled else { return }
         pressed = true
@@ -667,8 +685,6 @@ final class ButtonItem: ItemView {
 
 final class TimeItem: ItemView {
     let label = NSTextField(labelWithString: "0:00")
-    /// Pressed: the glyph or text dims at once, and comes back over a moment.
-    private(set) var pressed = false
     private var shown = ""
     override init(id: String, kind: String) {
         super.init(id: id, kind: kind)
@@ -827,6 +843,7 @@ final class GroupItem: ItemView {
         clipsToBounds = true
     }
     required init?(coder: NSCoder) { fatalError() }
+    /// Nothing is drawn behind a group: `style: "pill"` is drawn as `none` (docs/plugin-protocol.md, "Buttons").
     override func apply(_ spec: JSON, old: JSON) {
         super.apply(spec, old: old)
         children.set(spec.objs("items"))
@@ -839,7 +856,6 @@ final class GroupItem: ItemView {
         let r = bounds.width > 4 ? bounds.insetBy(dx: 2, dy: 0) : NSRect(x: bounds.minX, y: bounds.minY, width: 0, height: bounds.height)
         children.layoutRow(in: r, gapDefault: 0)
     }
-    /// Nothing is drawn behind a group: `style: "pill"` is drawn as `none` (docs/plugin-protocol.md, "Buttons").
 }
 
 // MARK: - A row of items, matched by id
@@ -909,14 +925,14 @@ final class ItemList {
             if prev.isEmpty && !views.isEmpty && !v.isHidden {
                 let a = v.alphaValue
                 v.alphaValue = 0
-                NSAnimationContext.runAnimationGroup { c in c.duration = 0.2; v.animator().alphaValue = a }
+                NSAnimationContext.runAnimationGroup { c in c.duration = Motion.duration; c.timingFunction = Motion.timing; v.animator().alphaValue = a }
             }
             next.append(v)
         }
         for v in old.values {
             specs[v.id] = nil
             v.allowedTouchTypes = []
-            NSAnimationContext.runAnimationGroup({ c in c.duration = 0.2; v.animator().alphaValue = 0 },
+            NSAnimationContext.runAnimationGroup({ c in c.duration = Motion.duration; c.timingFunction = Motion.timing; v.animator().alphaValue = 0 },
                                                  completionHandler: { v.removeFromSuperview() })
         }
         views = next
@@ -935,7 +951,10 @@ final class ItemList {
         return w
     }
 
-    /// Frames for the row, left to right: fixed widths, then fitting ones, then flexible ones share the rest.
+    /// Frames for the row, left to right: fixed widths, then fitting ones, then flexible ones share the rest. An
+    /// item is never squeezed below its width: one that doesn't fit whole (nor any after it) gets no width at all
+    /// and shows nothing, so a narrower region drops items from the right end instead of shrinking its buttons.
+    /// Frames glide while the bar is laid out after the user's touch (Motion.active).
     func layoutRow(in r: NSRect, gapDefault: CGFloat) {
         let r = r.isNull || !r.width.isFinite || r.width < 0 ? NSRect(x: 0, y: 0, width: 0, height: r.isNull ? 0 : max(0, r.height)) : r
         let row = views.filter { v in !v.isHidden && !outOfRow(v) }
@@ -945,22 +964,29 @@ final class ItemList {
             used += gap(v.spec, first: i == 0, gapDefault)
             if let n = fixed(v.spec) { widths.append(n); used += n }
             else if v.spec.str("width") == "flex" { widths.append(-1); flex += 1 }
-            else { let w = min(v.fitWidth(), r.width); widths.append(w); used += w }
+            else { let w = v.fitWidth(); widths.append(w); used += w }
         }
         let share = flex > 0 ? max(0, (r.width - used) / CGFloat(flex)) : 0
         var x = r.minX
+        var full = false
         for (i, v) in row.enumerated() {
             x += gap(v.spec, first: i == 0, gapDefault)
             let w = widths[i] < 0 ? share : widths[i]
-            let f = NSRect(x: x.rounded(), y: r.minY, width: max(0, min(w, r.maxX - x)).rounded(), height: r.height)
-            if v.frame != f { v.frame = f }
+            if !full && x + w > r.maxX + 0.5 && widths[i] >= 0 { full = true }
+            let f = full ? NSRect(x: min(x, r.maxX).rounded(), y: r.minY, width: 0, height: r.height)
+                         : NSRect(x: x.rounded(), y: r.minY, width: max(0, min(w, r.maxX - x)).rounded(), height: r.height)
+            Motion.setFrame(v, f)
             x += w
         }
         for l in lines where !l.isHidden {
             let f = NSRect(x: r.minX, y: 0, width: r.width, height: 2)
             if l.frame != f { l.frame = f }
         }
-        for b in behind where !b.isHidden { if b.frame != r { b.frame = r } }
+        // a surface behind the row: the region's rectangle, and for GoobBar's own plugins the bar's margins and the
+        // strip beside it too (RegionView.underlay)
+        let u: (left: CGFloat, right: CGFloat) = (container as? RegionView)?.underlay ?? (0, 0)
+        let under = NSRect(x: r.minX - u.left, y: r.minY, width: r.width + u.left + u.right, height: r.height)
+        for b in behind where !b.isHidden { if b.frame != under { b.frame = under } }
     }
 }
 
@@ -969,6 +995,24 @@ final class ItemList {
 final class RegionView: NSView {
     var list: ItemList!
     private var clockTimer: Timer?
+    /// How far past its left and right edges a `behind` surface reaches: set by the bar for GoobBar's own plugins
+    /// (to the bar's edges and under the strip, which is drawn over it). Otherwise nothing a plugin draws leaves its
+    /// region.
+    var underlay: (left: CGFloat, right: CGFloat) = (0, 0) {
+        didSet {
+            guard underlay != oldValue else { return }
+            let inside = underlay == (0, 0)
+            layer?.masksToBounds = inside; clipsToBounds = inside
+            relayout()
+        }
+    }
+    /// Fading out (Motion.fadeOut): already takes no touches.
+    var fading = false
+    /// The strip beside it is open (‹ or a slider): the region is narrower for a moment, and a centred line
+    /// starts at its item's left edge instead of moving towards the glass's middle (TextItem.place).
+    var narrowed = false {
+        didSet { if narrowed != oldValue { relayoutText() } }
+    }
 
     init(emit: @escaping (JSON) -> Void, images: @escaping (String) -> NSImage?) {
         super.init(frame: .zero)
@@ -978,13 +1022,24 @@ final class RegionView: NSView {
         list = ItemList(container: self, emit: emit, images: images)
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func hitTest(_ p: NSPoint) -> NSView? { fading ? nil : super.hitTest(p) }
 
     /// Shows a cleaned description (DescriptionCleaner): a `render`, or the region after `update`s were merged in.
-    func render(_ items: [JSON]) { list.set(items); relayout(); clocks() }
+    /// Items that stay glide to their new places (the controls folding in and out); new ones fade in.
+    func render(_ items: [JSON]) {
+        let first = list.views.isEmpty
+        list.set(items)
+        if first { relayout() } else { Motion.animating { relayout() } }
+        clocks()
+    }
 
     /// Lays the row out now. Only called for a new description or a new size, never from a clock.
     func relayout() { list.layoutRow(in: bounds, gapDefault: 8) }
     override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); relayout() }
+    private func relayoutText() {
+        func walk(_ l: ItemList) { for v in l.views { if let t = v as? TextItem { t.place() }; if let g = v as? GroupItem { walk(g.children) } } }
+        Motion.animating { walk(list) }
+    }
 
     /// Runs the clock-driven items 20 times a second while one of them moves; stops when none does.
     private func clocks() {

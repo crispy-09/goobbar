@@ -23,6 +23,9 @@ final class GoobBarPlugin {
     var topics: [String] = []
 
     var onWelcome: ((_ grants: Set<String>) -> Void)?
+    /// From the last `size`: how wide a `place: "behind"` surface is drawn (the region's width, or for GoobBar's
+    /// own plugins beside the strip, the bar's whole width: the picture reaches under the strip). Set before onSize.
+    private(set) var behindWidth: Double = 0
     var onSize: ((_ width: Double, _ shown: Bool) -> Void)?
     var onGesture: ((_ item: String, _ kind: String, _ dx: Double) -> Void)?
     var onPress: ((_ item: String) -> Void)?
@@ -147,7 +150,9 @@ final class GoobBarPlugin {
         case "ping": if let id = m["id"] { send(["type": "ok", "re": id]) }
         case "bye": if launchedByHost { exit(0) }          // the host is quitting: no point trying to reconnect
         case "takeoverEnded": onTakeoverEnded?(m.str("reason") ?? "")
-        case "size": onSize?(m.num("width") ?? 0, m.bool("shown") ?? true)
+        case "size":
+            behindWidth = m.num("behindWidth") ?? m.num("width") ?? 0
+            onSize?(m.num("width") ?? 0, m.bool("shown") ?? true)
         case "gesture": onGesture?(m.str("item") ?? "", m.str("kind") ?? "", m.num("dx") ?? 0)
         case "press": onPress?(m.str("item") ?? "")
         case "strip": onStrip?(m.str("item") ?? "", m.str("action") ?? "", m)

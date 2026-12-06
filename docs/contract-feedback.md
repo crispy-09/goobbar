@@ -41,3 +41,21 @@ The contract says a program "whose file is replaced while it runs" is refused. T
 So what matters isn't the file being replaced but the **code directory** changing. `SecCodeCheckValidity` on a running process compares the hash the process was started with against the file on disk. A file that is re-signed the same way, or rebuilt to identical bytes, still matches, because the signature's CMS blob (certificate, timestamp) isn't part of the code directory. Anything that changes the code, the signing options, the identifier or the entitlements gives a new hash, and the process is refused until it restarts. That is why the second review couldn't reproduce the refusal with a plain `codesign -f`.
 
 **A reliable test** changes the code directory on purpose: re-sign the running program with an extra option (`--options runtime,library`), or rebuild it after a code change, then make the other side open a new connection. The contract could say "whose code changed on disk" instead of "whose file was replaced". Not tried: modifying the file in place (same inode) while it runs, which macOS may answer by killing the process when it next pages in code.
+
+## Proposed: sound levels for visualisers (`levels`)
+
+GoobBar's visualiser should only move with the real sound. The plugin (or the host) can't measure it honestly by itself: a Core Audio process tap needs the "Screen & System Audio Recording" permission, which would make the Touch Bar app ask to record everything the Mac plays, and it would still not know which player the levels belong to. The player already has the samples, so the smallest addition is for the source to send them.
+
+- **Capability** `levels`: the source can send sound levels.
+- **Subscribe** with `"topics": [..., "levels"]`; a source sends them **only while a consumer is subscribed to `levels` and the source is playing**, and stops (one last all-zero message, or simply nothing) when paused.
+- **Event** `{"type": "levels", "at": 1764712345123, "bands": [0.0–1.0, …]}`: `at` is the Unix ms the levels belong to at the speaker (so a consumer can line them up with `outputLatency` the way it lines up lyrics), `bands` at most 64 numbers from low to high frequency, each 0–1 on a scale the source chooses to look right (e.g. dB from −60 to 0 mapped to 0–1). About 30 a second; a consumer must cope with fewer.
+- **Never stored or forwarded** by consumers beyond showing them; not part of `getState`.
+- Cost: 30 short lines a second only while someone is watching. GoobBar subscribes a source to `levels` only while one of its plugins subscribes to `media.levels`, and passes on only the latest to each plugin.
+
+Built against GoobBar's test source (`levels` with 16 made-up bands at 30 a second) and the media plugin's visualiser. GoobMusic doesn't offer it yet (its player is mpv; mpv's `lavfi` `astats`/`showfreqs` filters or a tap on its PCM output are the likely ways), so the visualiser stays hidden with GoobMusic, as it should.
+
+## The theme contract from Swift (for `theme.md`)
+
+GoobBar reads `theme.json` as `contracts/theme.md` says, but **there is no Swift `paletteFromSeed`**, so a native app can't derive the same `accent-text` as the web apps. GoobBar approximates the dark `accent-text` in CIE LCh (seed's hue, chroma at most 62, lightness 72–85); it is close to HCT tone 80 but not the same colour. Either of these would make native apps exact: the writer of `theme.json` also writes the derived accents (`"derived": {"dark": {"accent-text": "#…"}, "light": {…}}`), or GoobKit ships a small Swift port of `paletteFromSeed`. The first is smaller and also serves matugen-style writers.
+
+Also: when `source` is `wallpaper` and no app has written a `seed`, each app has to work out the wallpaper colour itself, and two apps will round differently. GoobBar uses its own approximation in that case and never writes the file.

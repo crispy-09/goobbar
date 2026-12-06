@@ -164,14 +164,14 @@ Changes some fields of items already there, without sending the rest: `{"type": 
 
 | Kind | Fields | Notes |
 | --- | --- | --- |
-| `text` | `text` or `runs`; `size` (11–18, default 15); `weight` (`regular`, `medium`, `semibold`, `bold`; default `semibold`); `align` (`left`, `center`); `transition` (`none`, `fade`, `push`) | Truncated with … when too long. `runs` is a list of `{"text", "weight", "alpha", "t"}`: pieces of one line with their own weight and opacity. |
+| `text` | `text` or `runs`; `size` (11–18, default 15); `weight` (`regular`, `medium`, `semibold`, `bold`; default `semibold`); `align` (`left`, `center`); `transition` (`none`, `fade`, `push`, `slideLeft`, `slideRight`) | Truncated with … when too long. `runs` is a list of `{"text", "weight", "alpha", "t", "size"}`: pieces of one line with their own weight, opacity and size (9–18; a smaller run sits on the same baseline, e.g. the media plugin's "NEXT"). |
 | `symbol` | `name` (SF Symbol), `size` (6–24, default 14), `color` (`#rrggbb`, default white) | The host bakes the colour in (the Touch Bar ignores tint colours). |
 | `image` | `imageId` (from `putImage`), `size` (points, square, 8–30), `corner` (0–15) | |
-| `button` | `symbol` or `title`; `size` of the symbol (6–24, default 15); `enabled` (default true); `style` (`plain`, `pill`) | A tap sends `press`. Width defaults to 44. |
+| `button` | `symbol` or `title`; `subtitle` (a second, smaller line under the title); `size` of the symbol (6–24, default 15); `enabled` (default true); `selected` (drawn lit); `style` (`plain`, `pill`) | A tap sends `press`. Width defaults to 44. |
 | `group` | `items`, `style` (`pill`: a rounded frosted capsule, or `none`) | A row inside the row. |
 | `progress` | `style` (`line`: 2 pt along the region's bottom edge, outside the row; `bar`: a slider in the row), `value` (0–1) **or** `clock`; `color`; `seekable` (bar only) | With `seekable`, a drag sends `seek` events with `fraction`. |
 | `time` | `clock`, `show` (`elapsed`, `remaining`) | `1:23` / `-2:01`, monospaced digits. |
-| `surface` | `pixelWidth`, `pixelHeight` | The fast path, below. |
+| `surface` | `pixelWidth` (1–2000), `pixelHeight` (1–120); `place` (`row`, the default, or `behind`) | The fast path, below. `behind` lays it under the whole region, outside the row, and lets touches through to the items above it (the visualiser behind the lyric). The picture is scaled to the item. |
 | `spacer` | | Empty; usually `"width": "flex"`. |
 
 **Centred text** (`align: "center"`) is centred on the glass, as LyricsBar's lyric is, when it fits there without leaving its item; otherwise it moves just far enough to fit.
@@ -182,7 +182,24 @@ Changes some fields of items already there, without sending the rest: `{"type": 
 
 **Images.** `{"type": "putImage", "id": 5, "imageId": "cover-1", "mime": "image/jpeg", "data": "<base64>"}` stores a PNG or JPEG of at most 512 KB and **at most 1024 × 1024 pixels** for this plugin; reply `ok` once it is decoded. The pixel size is read from the file's header (`CGImageSourceCopyPropertiesAtIndex`) before anything is decoded, since a small file can hold a huge image; a larger one gets `invalid` ("At most 1024 × 1024 pixels"). The image is decoded off the main thread (`CGImageSourceCreateThumbnailAtIndex`, at most 1024 px a side), at most 4 waiting per plugin (more get `busy`). The host keeps 16 MB of **decoded** images per plugin and drops the least recently used beyond that; an item naming an image the host doesn't have draws nothing, so a plugin re-sends one it hasn't used for a while (the media plugin counts only on its last three). An `imageId` is per plugin.
 
-**Not implemented in the host yet:** `takeover`, the `surface` item and the fast path (`createSurface` gets `unsupported`), `raw` touches are sent but untested, and `visible` is sent on hand-back but not when a region is hidden by layout.
+**Not implemented in the host yet:** `takeover` (`unsupported`); `raw` touches are sent but untested, and `visible` is sent on hand-back but not when a region is hidden by layout.
+
+### Settings a plugin declares
+
+A plugin may declare its settings once it is welcomed; the host shows them in its menu bar menu, under an item named after the plugin, stores the user's values in `config.json` (`pluginSettings`) and tells the plugin:
+
+```json
+{"type": "settings", "id": 4, "items": [
+  {"key": "words", "title": "Light Up Each Word", "kind": "switch", "default": true, "section": "Lyrics"},
+  {"key": "visualiser", "title": "Visualiser", "kind": "choice", "default": "behind", "section": "Bar",
+   "options": [{"value": "off", "title": "Off"}, {"value": "behind", "title": "Behind the Line"}, {"value": "compact", "title": "Beside the Cover"}]}]}
+```
+
+Reply `ok`, then at once and after every change `{"type": "settings", "values": {"words": true, "visualiser": "behind"}}`. At most 32 items; keys and values 64 bytes, titles 100; a choice needs at least one option, and a default that isn't one of them becomes the first. A stored value that is no longer valid (the plugin changed its options) gives the default. Switches show ticked; choices as a submenu "Title: Current"; `section` starts a heading. The settings window, when it exists, will show the same declarations.
+
+### The suite theme
+
+After `welcome` and whenever the shared theme changes, the host sends `{"type": "theme", "source": "wallpaper", "seed": "#4f5f3a", "accent": "#a5b78d"}`. The host reads and watches GoobKit's theme file (`contracts/theme.md`; read only, GoobBar never writes it) and gives plugins one colour to use for accents on the dark bar: the dark scheme's `accent-text`. Plugins don't read the file themselves. See the README ("Colours") for how the accent is worked out without a Swift `paletteFromSeed`.
 
 ### Limits
 
@@ -241,14 +258,14 @@ All plugins get the same thresholds, which are LyricsBar's. Touch feedback that 
 
 For a plugin that draws its own pictures at display rate (the visualiser).
 
-1. The plugin puts a `surface` item in its region and asks for buffers: `{"type": "createSurface", "id": 9, "item": "viz", "pixelWidth": 400, "pixelHeight": 60, "buffers": 2}`.
-2. The host creates one shared memory object (`shm_open`, then unlinked at once, so only the two processes hold it) of `buffers × pixelWidth × pixelHeight × 4` bytes, and replies `{"type": "surface", "re": 9, "stride": 1600, "buffers": 2, "format": "BGRA8-premultiplied"}` with its file descriptor attached to that same line (`SCM_RIGHTS`). The plugin `mmap`s it.
-3. To show a frame the plugin writes into a buffer it owns and sends `{"type": "frame", "item": "viz", "buffer": 0}`. The buffer then belongs to the host until the host sends `{"type": "released", "item": "viz", "buffer": 0}`, after it has copied it to the screen (on its next display refresh). At the start the plugin owns every buffer.
-4. The host draws at most one frame per display refresh; a newer frame for the same item releases the older one unseen.
+1. The plugin puts a `surface` item in its region and asks for buffers: `{"type": "createSurface", "id": 9, "item": "viz", "pixelWidth": 400, "pixelHeight": 60, "buffers": 2}` (1–3 buffers, at most 4 surfaces a plugin, the `surface` grant).
+2. The host creates one shared memory object of `buffers × pixelWidth × pixelHeight × 4` bytes and replies `{"type": "surface", "re": 9, "item": "viz", "stride": 1600, "buffers": 2, "pixelWidth": 400, "pixelHeight": 60, "format": "BGRA8-premultiplied"}` with its file descriptor attached to that same line (`SCM_RIGHTS`, on the line's first byte). The plugin `mmap`s it read-write. The object is a file made with `mkstemp` in the user's own temporary folder and unlinked at once, so only the two processes hold it (Swift can't call the variadic `shm_open`; the effect is the same, and the plugin can't tell). A second `createSurface` for the same item replaces the first.
+3. To show a frame the plugin writes into a buffer it owns and sends `{"type": "frame", "item": "viz", "buffer": 0}`. The buffer then belongs to the host until the host sends `{"type": "released", "item": "viz", "buffer": 0}`. The host copies the frame at once, on its main thread, into one of two IOSurfaces of its own that it gives the layer in turn, and releases the buffer straight away; so in practice a plugin with two buffers always has one free.
+4. Frames are shown as they come; a plugin is expected to pace itself (the media plugin draws one per `levels` message, about 30 a second).
 
-The memory is never read by the host while the plugin owns it, so there is no tearing and no locking. Copying a 400 × 60 frame is 96 KB, nothing at 60 frames a second.
+The memory is never read by the host while the plugin owns it, so there is no tearing and no locking. The cost was measured with the media plugin's visualiser behind the line (988 × 60 pixels, 30 frames a second, preview window): first, with each frame made into a `CGImage`, Core Animation converted its colours on every commit and the host used 8.1 % CPU (the plugin 6.4 %, anti-aliased paths); giving the layer an IOSurface directly, drawing plain rectangles at 1 px a point across, and drawing only when levels arrive brought it to **host 4.1–4.4 %, plugin 2.5–2.7 %**.
 
-**Why not IOSurface**, as the README first said: sharing an IOSurface between processes needs a Mach port (or XPC), and a Unix socket can't carry one; it would also tie plugins to Apple's frameworks. Shared memory and a file descriptor work from any language. **The host side of the fast path isn't implemented yet**; it comes with the visualiser.
+**Why not an IOSurface shared with the plugin:** sharing one between processes needs a Mach port (or XPC), and a Unix socket can't carry one; it would also tie plugins to Apple's frameworks. Shared memory and a file descriptor work from any language. The host uses IOSurfaces only on its own side.
 
 The host sends `{"type": "visible", "visible": false}` when its bar isn't on the glass (handed back to the regular Touch Bar, or the plugin hidden), so a drawing plugin can stop. It can't report the Touch Bar going dark after its idle timeout: no API was found that says so.
 
@@ -295,6 +312,10 @@ A plugin with `topic:media:command` sends a contract request to one source and g
 The host gives the request its own id towards the source and maps the reply back; it waits the consumer's times from the contract (6 s, 11 s for `getArtwork`, 16 s for `playItems`) and answers `busy` on its own if the source doesn't reply by then. The plugin never sends `hello`, `subscribe` or `ping` along a topic: those are the host's. When a source goes away the host sends `publishers` again without it (and nothing else: the contract's "show nothing, not an error").
 
 So a media plugin is written against the contract's messages, and the host does the contract's connection work once. Which source the plugin shows, when several play, is the plugin's decision (the user's choice first, then the newest `lastActive` that is playing, as the contract suggests).
+
+### `media.levels`
+
+A plugin subscribed to `media.levels` (covered by the `topic:media` grant) receives sound levels from sources that offer the proposed `levels` capability (`docs/contract-feedback.md`): `{"type": "topic", "topic": "media.levels", "from": "dev.goob.testsource", "msg": {"type": "levels", "at": 1764712345123, "bands": [0.42, 0.8, …]}}`. The host subscribes a source to `levels` only while at least one plugin listens, sends each plugin only the latest (at most 30 a second), and never stores them. Bands: at most 64, each 0–1 (clamped). Only the test source offers levels now; GoobMusic doesn't.
 
 ### Other topics
 

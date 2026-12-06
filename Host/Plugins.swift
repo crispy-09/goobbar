@@ -90,6 +90,14 @@ final class PluginSession {
             for p in m.objs("items").prefix(Limits.items) where DescriptionCleaner.merge(p, into: &description) { changed = true }
             if changed { description = DescriptionCleaner.clean(description); dirty = true; flush() }
         case "putImage": putImage(m)
+        case "background":
+            // the cover as the bar's background (General → Background → Album Art): GoobBar's own plugins only,
+            // from an image it uploaded; null gives the wallpaper back
+            guard isFirstParty(pluginId) else { error(m, "denied", "The background is for GoobBar's own plugins"); return }
+            if m["imageId"] is NSNull || m["imageId"] == nil { host?.backgroundFrom(self, nil) }
+            else if let i = m.str("imageId"), let img = image(i) { host?.backgroundFrom(self, (capped(i, 200), img)) }
+            else { error(m, "notFound", "No such image"); return }
+            reply(m, ["type": "ok"])
         case "toast":
             guard grants.contains("toast") else { error(m, "denied", "Not allowed to show messages"); return }
             guard let text = m.str("text") else { error(m, "invalid", "text is missing"); return }
@@ -607,6 +615,7 @@ final class PluginHost {
             }
             self.sessions.removeAll { $0 === s }
             if Takeover.shared.holder === s { Takeover.shared.end("ended") }
+            if self.backgroundOwner === s { self.backgroundOwner = nil; self.backgroundChanged(nil) }
             AskPanel.shared.sessionEnded(s)
             s.view.stop()
             s.dropSurfaces()
@@ -618,6 +627,14 @@ final class PluginHost {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak s] in
             if let s, !s.greeted { s.conn.hangUp() }            // no hello in time
         }
+    }
+
+    /// Who set the background and with what; the session's end gives the wallpaper back.
+    private weak var backgroundOwner: PluginSession?
+    var backgroundChanged: ((String, NSImage)?) -> Void = { _ in }
+    func backgroundFrom(_ s: PluginSession, _ v: (String, NSImage)?) {
+        backgroundOwner = v == nil ? nil : s
+        backgroundChanged(v.map { ("\(s.pluginId)|\($0.0)", $0.1) })
     }
 
     func joined(_ s: PluginSession) {

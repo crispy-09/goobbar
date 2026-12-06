@@ -39,6 +39,7 @@ plugin.settings = [
     choice("visualiser", "Visualiser", "behind", [("off", "Off"), ("behind", "Behind the Line"), ("compact", "Beside the Cover")], section: "Bar"),
     toggle("artColour", "Colour From the Artwork", false, section: "Bar"),
     choice("paused", "While Paused", "lyrics", [("lyrics", "The Line"), ("title", "Title and Artist"), ("controls", "Controls")], section: "Bar"),
+    choice("coverPaused", "Cover While Paused", "10", [("10", "Dims After 10 s"), ("60", "Dims After a Minute"), ("never", "Stays")], section: "Bar"),
     choice("tap", "Tap on the Line", "pause", [("pause", "Play or Pause"), ("controls", "Show Controls"), ("none", "Nothing")], section: "Bar"),
     choice("hold", "Hold on the Line", "controls", [("controls", "Show Controls"), ("pause", "Play or Pause"), ("none", "Nothing")], section: "Bar"),
     toggle("swipe", "Swipe for Next and Previous", true, section: "Bar"),
@@ -151,6 +152,7 @@ var lastVolumeSent = 0.0
 var regionWidth = 988.0
 var visible = true
 var lastSent: [JSON] = []
+var sentBackground: String?
 
 /// Covers uploaded to the host, oldest first. The host keeps a plugin's images within a budget (16 MB decoded) and
 /// drops the least recently used, so only the last three are counted on; an older one is fetched again (from the
@@ -174,12 +176,23 @@ func titleRuns(_ s: Source, dim: Bool = false) -> [JSON] {
     return runs
 }
 
-/// Near the end of a song: its title, then NEXT and the next song (LyricsBar's outro card).
+/// A queue item as a title line (the same runs the title card has once it plays, so a swipe that landed on it
+/// and the title card that follows are the same text).
+func itemRuns(_ it: JSON?) -> [JSON]? {
+    guard let it, let t = it.str("title"), !t.isEmpty else { return nil }
+    var runs: [JSON] = [["text": t, "weight": "semibold", "alpha": 1]]
+    if let a = it.str("artist"), !a.isEmpty { runs.append(["text": "   " + a, "weight": "regular", "alpha": 0.6]) }
+    return runs
+}
+
+/// Near the end of a song: its title, then NEXT and the next song (LyricsBar's outro card); the title alone when
+/// the next song isn't known, as LyricsBar does.
 func outroRuns(_ s: Source) -> [JSON]? {
-    guard on("upNext"), s.playing, let d = s.duration, d > 20, let n = s.nextInQueue, let nt = n.str("title") else { return nil }
+    guard on("upNext"), s.playing, let d = s.duration, d > 20 else { return nil }
     let left = d - s.position
     guard left <= 8, left > 0.3 else { return nil }
     var runs = titleRuns(s)
+    guard let n = s.nextInQueue, let nt = n.str("title") else { return runs }
     runs.append(["text": "        NEXT  ", "weight": "bold", "alpha": 0.45, "size": 10])
     runs.append(["text": nt, "weight": "semibold", "alpha": 0.85])
     if let a = n.str("artist"), !a.isEmpty { runs.append(["text": "   " + a, "weight": "regular", "alpha": 0.45]) }
@@ -191,18 +204,28 @@ func currentLine(_ s: Source) -> (String, [JSON], Bool)? {
     guard let ly = s.lyrics, ly.str("trackId") == s.trackId, ly.bool("synced") == true else { return nil }
     let lines = ly.objs("lines")
     let pos = s.lyricPosition
-    guard let i = lines.lastIndex(where: { ($0.num("t") ?? .infinity) <= pos }) else { return nil }
+    // music without words shows ♪ (LyricsBar's): before the first line, on a line that is empty or only a note
+    // (sources mark instrumental parts that way; GoobMusic's lyrics panel draws such a line as ♪), and after a
+    // line's `end` when the next line is more than 1.5 s away
+    let note: [JSON] = [["text": "♪"]]
+    guard !lines.isEmpty else { return nil }
+    guard let i = lines.lastIndex(where: { ($0.num("t") ?? .infinity) <= pos }) else { return ("gap:start", note, false) }
     let line = lines[i]
-    // a line is blanked only when the gap from its end to the next line (or the end of the song) is more than 1.5 s
     if let end = line.num("end") {
         let next = i + 1 < lines.count ? (lines[i + 1].num("t") ?? .infinity) : (s.duration ?? .infinity)
-        if next - end > 1.5 && pos >= end { return ("gap:\(i)", [["text": "♪", "alpha": 0.6]], false) }
+        if next - end > 1.5 && pos >= end { return ("gap:\(i)", note, false) }
     }
     let text = line.str("text") ?? ""
+    if isBreak(text) { return ("gap:\(i)", note, false) }
     let words = line.objs("words")
     let timed = on("words") && !words.isEmpty && words.compactMap { $0.str("text") }.joined() == text && s.state?.bool("positionCoarse") != true
     let runs: [JSON] = timed ? words.map { ["text": $0.str("text") ?? "", "t": $0.num("t") ?? 0] } : [["text": text]]
     return ("line:\(i)", runs, timed)
+}
+
+/// A lyric line with nothing to sing: empty, blank, or only music notes.
+func isBreak(_ text: String) -> Bool {
+    text.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) || "♪♫♬♩🎵🎶".unicodeScalars.contains($0) }
 }
 
 func artItem(_ s: Source?, dim: Bool) -> JSON {
@@ -242,6 +265,20 @@ func extras(_ s: Source) -> JSON? {
     return items.isEmpty ? nil : ["kind": "group", "id": "extras", "style": "pill", "items": items, "gap": 12]
 }
 
+/// How long the cover stays bright (and stays as the background) after pausing; nil: always.
+var coverPausedLimit: Double? { Double(pick("coverPaused")) }
+
+/// The song before this one, from the queue window.
+func previousInQueue(_ s: Source) -> JSON? {
+    guard let q = s.queue, let cur = q.num("current"), let off = q.num("offset") else { return nil }
+    let items = q.objs("items"), i = Int(cur - off) - 1
+    return items.indices.contains(i) ? items[i] : nil
+}
+
+/// After a swipe the host shows the song it landed on; the line is kept as it was until the song changes (at
+/// most 4 s), so nothing of the old song comes back in between.
+var swipeHold: (track: String, until: Date)?
+
 /// Everything in the region for the current mode.
 func describe() -> [JSON] {
     guard let s = sources[shownId ?? ""], s.track != nil else {
@@ -250,7 +287,7 @@ func describe() -> [JSON] {
         _ = any
         return [["kind": "symbol", "id": "idle", "name": "music.note", "size": 15, "width": 30, "alpha": 0.4, "gestures": ["tap"]]]
     }
-    let dimArt = !s.playing && Date().timeIntervalSince(pausedSince ?? Date()) > 10
+    let dimArt = !s.playing && coverPausedLimit.map { Date().timeIntervalSince(pausedSince ?? Date()) > $0 } ?? false
     var items: [JSON] = [artItem(s, dim: dimArt)]
     let clock = s.clock ?? ["position": 0, "positionAt": nowMs(), "rate": 0]
     let viz = pick("visualiser")
@@ -328,15 +365,16 @@ func describe() -> [JSON] {
         (key, runs, timed) = l
         key += "|\(trackKey)"
     } else {
-        key = "title:\(trackKey)"; runs = titleRuns(s, dim: true)
+        // no synced lyrics: the title stays as the title card showed it (same text, so nothing moves)
+        key = "title:\(trackKey)"; runs = titleRuns(s)
     }
     if key != lineKey {
-        // a new line pushes up; a new song's title slides in from the side after a swipe, else fades
+        // LyricsBar's: every change pushes up from below (lines, ♪, the title card); the end-of-song card and the
+        // next song's title after it come in from the right, and after a swipe from the side it went
         if let p = pendingSlide, Date().timeIntervalSince(p.1) < 4, key.hasPrefix("title:") { lineTransition = p.0; pendingSlide = nil }
-        else if key.hasPrefix("line:") && lineKey.hasPrefix("line:") { lineTransition = "push" }
-        else if key.hasPrefix("gap:") || lineKey.hasPrefix("gap:") { lineTransition = "fade" }
         else if key.hasPrefix("outro:") { lineTransition = "slideLeft" }
-        else { lineTransition = lineKey.hasPrefix("line:") ? "push" : "fade" }
+        else if lineKey.hasPrefix("outro:") && key.hasPrefix("title:") { lineTransition = "slideLeft" }
+        else { lineTransition = "push" }
         lineKey = key
     }
     var gestures = ["tap", "hold"]
@@ -344,7 +382,18 @@ func describe() -> [JSON] {
     let lineLike = on("lineLike") ? likeButton(s) : nil
     var line: JSON = ["kind": "text", "id": "line", "width": "flex", "align": pick("align") == "left" ? "left" : "center",
                       "transition": lineTransition, "runs": runs, "gestures": gestures, "alpha": s.playing ? 1 : 0.8, "gap": 10]
+    if on("swipe") {
+        // what the host slides in beside the line while it is dragged (LyricsBar's swipe between songs)
+        var sw: JSON = ["current": titleRuns(s), "restart": s.position > 3]
+        if let n = itemRuns(s.nextInQueue) { sw["next"] = n }
+        if let p = itemRuns(previousInQueue(s)) { sw["previous"] = p }
+        line["swipe"] = sw
+    }
     if timed, var c = s.clock { c["offset"] = s.lyricOffset; line["clock"] = c }
+    // the host holds what a swipe landed on: the line is sent as it was until the song changes
+    if let h = swipeHold, h.track == trackKey, Date() < h.until, let held = lastSent.first(where: { $0.str("id") == "line" }) {
+        line = held
+    } else if swipeHold != nil, swipeHold!.track != trackKey || Date() >= swipeHold!.until { swipeHold = nil }
     items.append(line)
     if var b = lineLike { b["gap"] = 4; b["alpha"] = s.liked == true ? 1 : 0.6; items.append(b) }
     if on("progress"), s.duration != nil {
@@ -388,6 +437,15 @@ func refresh() {
     if !(items as NSArray).isEqual(to: lastSent) {
         plugin.render(items)
         lastSent = items
+    }
+    // the cover as the bar's background (used when GoobBar's Background is Album Art): while playing and while
+    // the cover stays bright after a pause
+    var bg: String?
+    if let s, let img = artFor[s.id], s.track != nil,
+       s.playing || coverPausedLimit.map({ Date().timeIntervalSince(pausedSince ?? Date()) <= $0 }) ?? true { bg = img }
+    if bg != sentBackground {
+        sentBackground = bg
+        plugin.request(["type": "background", "imageId": bg ?? NSNull()])
     }
     Visualiser.shared.update()
 }
@@ -485,9 +543,26 @@ plugin.onGesture = { item, kind, dx in
     case ("line", "tap"): lineAction(pick("tap"))
     case ("line", "hold"): lineAction(pick("hold"))
     case ("line", "dragEnded"):
-        guard on("swipe") else { return }
-        if dx < -60 { pendingSlide = ("slideLeft", Date()); command("next") }
-        else if dx > 60 { pendingSlide = ("slideRight", Date()); command("previous") }
+        // the host's thresholds (TextItem): past 60 pt it lands; to the right, with more than 3 s played, the
+        // first 150 pt are ↶ (from the top) and further is the song before
+        guard on("swipe"), let s = sources[shownId ?? ""] else { return }
+        let trackKey = "\(s.id)|\(s.trackId ?? "")"
+        if dx < -60 {
+            pendingSlide = ("slideLeft", Date()); swipeHold = (trackKey, Date().addingTimeInterval(4)); command("next")
+        } else if dx > 60 {
+            if s.position > 3 && dx <= 150 {
+                command("seek", ["position": 0])
+                titleCardUntil = on("titleCard") ? Date().addingTimeInterval(3) : .distantPast
+                lineKey = ""; refresh()
+            } else {
+                pendingSlide = ("slideRight", Date()); swipeHold = (trackKey, Date().addingTimeInterval(4))
+                // the song before, even when "previous" alone would only restart this one (LyricsBar's way)
+                if s.position > 3 {
+                    command("seek", ["position": 0])
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { command("previous", to: s.id) }
+                } else { command("previous") }
+            }
+        }
     default: break
     }
 }
@@ -633,7 +708,7 @@ func syncTopics() {
 plugin.onVisible = { v in visible = v; syncTopics(); Visualiser.shared.update() }
 plugin.onReleased = { item, b in Visualiser.shared.released(item, b) }
 plugin.onWelcome = { _ in
-    lastSent = []; lineKey = ""; lastTrackKey = ""; uploadedArt = []; artFor = [:]; artColour = [:]
+    lastSent = []; lineKey = ""; lastTrackKey = ""; uploadedArt = []; artFor = [:]; artColour = [:]; sentBackground = nil
     plugin.topics = ["media"]; Visualiser.shared.reset()
 }
 plugin.onDisconnect = { sources = [:]; shownId = nil; Visualiser.shared.reset() }
@@ -778,7 +853,7 @@ final class Visualiser {
 var ticker: Timer?
 func keepTicking() {
     let s = sources[shownId ?? ""]
-    let pausedWaiting = s.map { !$0.playing && $0.track != nil && Date().timeIntervalSince(pausedSince ?? Date()) < 11 } ?? false
+    let pausedWaiting = s.map { !$0.playing && $0.track != nil && Date().timeIntervalSince(pausedSince ?? Date()) < max(3, (coverPausedLimit ?? 0) + 1) } ?? false
     let moving = (s?.playing ?? false) || Date() < titleCardUntil || (mode != .line && !pausedControls) || pausedWaiting
     if moving, ticker == nil {
         ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in refresh() }

@@ -176,6 +176,24 @@ expect "[[ \$(hook removeplugin dev.example.weather) == removed && ! -e $H/Plugi
 sleep 3
 expect "! pgrep -f '$H/Plugins/' > /dev/null" "and the removed plugin isn't running"
 
+print "== 12: music without words shows a note (the media plugin with line-synced lyrics)"
+# an intro before the first line, an empty line and a line that is only ♪ (GoobTestSource --breaks)
+kill "$TP" 2>/dev/null; sleep 0.5
+"$B/GoobTestSource" --quiet --breaks > "$H/ts.log" 2>&1 & TP=$!
+# only the line's own lyrics count: a title card, or another source that is playing on this Mac taking the line for
+# a moment (the media plugin follows the newest active one), is left out of the sequence
+seen=""; last=""
+for i in {1..90}; do
+  t=$(hook dump | grep -m1 '^  text line' | sed -E 's/.*text="([^"]*)".*/\1/')
+  case "$t" in ♪|"the first words after an intro"|"a second line"|"back after an empty line"|"back after a note line"|"") [[ "$t" != "$last" ]] && seen+="[$t]"; last="$t";; esac
+  sleep 0.5
+  [[ "$seen" == *"[back after a note line]"* ]] && break
+done
+expect "[[ '$seen' == *'[♪][the first words after an intro]'* ]]" "before the first line: ♪"
+expect "[[ '$seen' == *'[a second line][♪][back after an empty line]'* ]]" "an empty line: ♪"
+expect "[[ '$seen' == *'[back after an empty line][♪][back after a note line]'* ]]" "a line that is only ♪: ♪"
+expect "[[ '$seen' != *'[]'* ]]" "the line is never blank while lyrics play"
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

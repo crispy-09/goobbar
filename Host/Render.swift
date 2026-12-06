@@ -74,7 +74,13 @@ class ItemView: NSView {
     func apply(_ spec: JSON, old: JSON) {
         self.spec = spec
         allowedTouchTypes = touchable ? [.direct] : []
-        alphaValue = CGFloat(spec.num("alpha", in: 0...1) ?? 1)
+        setAlpha(CGFloat(spec.num("alpha", in: 0...1) ?? 1), animated: !old.isEmpty)
+    }
+    /// A change of alpha (a cover dimming while paused) fades, as LyricsBar's does.
+    func setAlpha(_ a: CGFloat, animated: Bool, duration: Double = 0.5) {
+        guard abs(alphaValue - a) > 0.001 else { return }
+        if animated { NSAnimationContext.runAnimationGroup { c in c.duration = duration; animator().alphaValue = a } }
+        else { alphaValue = a }
     }
     var touchable: Bool { !gestures.isEmpty }
     /// Width for `"width": "fit"`.
@@ -146,7 +152,7 @@ class ItemView: NSView {
         if held { return }
         if dragging {
             dragging = false
-            if gestures.contains("drag") { send("dragEnded", dx: x - s); dragEnded() }
+            if gestures.contains("drag") { send("dragEnded", dx: x - s); dragEnded(x - s) }
             return
         }
         if abs(x - s) < 10 && Date().timeIntervalSince(startTime) < 0.5 { tapped() }
@@ -157,14 +163,15 @@ class ItemView: NSView {
         startX = nil
         raw("cancelled", s)
         touchUp(inside: false)
-        if dragging { dragging = false; if gestures.contains("drag") { send("dragCancelled"); dragEnded() } }
+        if dragging { dragging = false; if gestures.contains("drag") { send("dragCancelled"); dragEnded(nil) } }
     }
     func touchDown() {}
     func touchUp(inside: Bool) {}
     func tapped() { if gestures.contains("tap") { send("tap") } }
     func dragBegan() {}
     func dragMoved(_ dx: CGFloat) {}
-    func dragEnded() {}
+    /// `dx`: where the finger let go; nil when the touch was cancelled.
+    func dragEnded(_ dx: CGFloat?) {}
 }
 
 final class SpacerItem: ItemView {}
@@ -202,7 +209,14 @@ final class TextItem: ItemView {
         let oldText = (old.objs("runs").isEmpty ? [["text": old.str("text") ?? ""]] : old.objs("runs")).compactMap { $0.str("text") }.joined()
         super.apply(spec, old: old)
         let changed = oldText != plain
-        if changed, !old.isEmpty {
+        // after a swipe landed, the landed text stays until the plugin's text changes; when it changes to the same
+        // text (the next song's title) nothing moves
+        if settling || swiping { if changed { changedMeanwhile = true }; return }   // shown once the finger's swipe is done
+        let holding = landed.map { $0.until > Date() } ?? false
+        if holding && !changed { return }
+        let sameAsLanded = holding && landed?.plain == plain
+        landed = nil
+        if changed, !old.isEmpty, !sameAsLanded {
             switch spec.str("transition") ?? "none" {
             case "push":
                 let t = CATransition(); t.type = .push; t.subtype = .fromTop; t.duration = 0.22
@@ -221,7 +235,7 @@ final class TextItem: ItemView {
         }
         lit = -1
         draw(force: true)
-        if changed || old.isEmpty { place() }       // the label is as wide as its text
+        if changed || old.isEmpty || sameAsLanded { place() }       // the label is as wide as its text
     }
 
     private func font(_ weight: String?, size runSize: Double? = nil) -> NSFont {
@@ -230,14 +244,14 @@ final class TextItem: ItemView {
         return .systemFont(ofSize: size, weight: w)
     }
 
-    func attributed(litUpTo n: Int?) -> NSAttributedString {
+    func attributed(litUpTo n: Int?, runs given: [JSON]? = nil) -> NSAttributedString {
         let p = NSMutableParagraphStyle()
         p.alignment = spec.str("align") == "center" ? .center : .left
         p.lineBreakMode = .byTruncatingTail
         let dim = CGFloat(spec.num("dimAlpha", in: 0...1) ?? 0.4)
         let a = NSMutableAttributedString()
         var timedIndex = 0
-        for r in runs {
+        for r in given ?? runs {
             var alpha = CGFloat(r.num("alpha", in: 0...1) ?? 1)
             if let n, r.num("t") != nil {
                 if timedIndex >= n { alpha *= dim }
@@ -258,6 +272,7 @@ final class TextItem: ItemView {
     }
 
     private func draw(force: Bool) {
+        guard landed == nil, !settling, !swiping else { return }
         let n = litCount()
         guard force || n != lit else { return }
         lit = n ?? -1
@@ -295,15 +310,178 @@ final class TextItem: ItemView {
     // A dragged line follows the finger and glides back when let go. It moves by its layer's transform with
     // implicit actions off, never by its frame: a frame change on every touch makes the Touch Bar measure the
     // whole bar again (docs/seam.md, "Animation must not cause layout"; LyricsBar does the same).
+    //
+    // With `swipe` in the description (LyricsBar's swipe between songs): while the finger is down the line shows
+    // `swipe.current` (the song), fading as it moves away, and what a swipe lands on comes in beside it: the next
+    // song (`swipe.next`, else ⏭) to the left; to the right ↶ when `swipe.restart` (held for `hitch` after `land`
+    // points), then the previous song (`swipe.previous`, else ⏮). Let go past `landAt` points and it slides into
+    // place and stays there until the plugin's description changes.
+    static let landAt: CGFloat = 60, land: CGFloat = 80, hitch: CGFloat = 70, fadeOver: CGFloat = 110
+    private let preview = PassLabel(labelWithString: "")
+    private var swiping = false, settling = false
+    private var restore: NSAttributedString?
+    private var shownTarget: String?
+    private var landing: (target: String, start: CGFloat, rest: CGFloat, travel: CGFloat)?
+    private var landed: (plain: String, until: Date)?
+    private var changedMeanwhile = false
+    private var swipeSpec: JSON? { spec.obj("swipe") }
+
+    private func swipeText(_ target: String) -> NSAttributedString {
+        if let r = swipeSpec?.objs(target), !r.isEmpty { return attributed(litUpTo: nil, runs: r) }
+        let name = ["restart": "arrow.uturn.backward", "previous": "backward.end.fill", "next": "forward.end.fill"][target] ?? "music.note"
+        let att = NSTextAttachment()
+        if let img = bakedSymbol(name, 15) {
+            att.image = img; att.bounds = CGRect(x: 0, y: -2, width: img.size.width, height: img.size.height)
+        }
+        let a = NSMutableAttributedString(attachment: att)
+        let p = NSMutableParagraphStyle(); p.alignment = .left
+        a.addAttributes([.font: font(nil), .paragraphStyle: p], range: NSRange(location: 0, length: a.length))
+        return a
+    }
+    /// Where text of width `w` rests in this item: centred on the glass, or at the left edge.
+    private func restX(_ w: CGFloat) -> CGFloat {
+        guard spec.str("align") == "center", let win = window else { return 0 }
+        let mid = convert(NSPoint(x: win.frame.width / 2, y: 0), from: nil).x
+        return max(0, min(bounds.width - w, (mid - w / 2).rounded()))
+    }
+
+    /// Shows the plugin's own text again after a swipe.
+    private func showSpec(fade: Bool) {
+        if fade { let t = CATransition(); t.type = .fade; t.duration = 0.2; label.layer?.add(t, forKey: "text") }
+        lit = -1; draw(force: true); place()
+    }
+
+    override func dragBegan() {
+        guard let sw = swipeSpec else { return }
+        swiping = true
+        if let f = finishSwipe { finishSwipe = nil; f() }
+        layer?.masksToBounds = true
+        label.layer?.removeAnimation(forKey: "text")
+        restore = nil
+        let cur = sw.objs("current")
+        if !cur.isEmpty {
+            let a = attributed(litUpTo: nil, runs: cur)
+            if a.string != label.attributedStringValue.string {
+                restore = label.attributedStringValue
+                let t = CATransition(); t.type = .fade; t.duration = 0.15
+                label.layer?.add(t, forKey: "text")
+                label.attributedStringValue = a
+                placeLabel(width: measure(a))
+            }
+        }
+        if preview.superview == nil {
+            preview.wantsLayer = true; preview.lineBreakMode = .byTruncatingTail; preview.maximumNumberOfLines = 1
+            preview.shadow = label.shadow
+            addSubview(preview)
+        }
+        preview.isHidden = true; shownTarget = nil; landing = nil
+    }
+    private func placeLabel(width: CGFloat) {
+        let h = ceil(label.intrinsicContentSize.height)
+        let w = min(bounds.width, width)
+        label.frame = NSRect(x: spec.str("align") == "center" ? restX(w) : 0, y: ((bounds.height - h) / 2).rounded(), width: w, height: h)
+    }
+
     override func dragMoved(_ dx: CGFloat) {
         guard let l = label.layer else { return }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         l.removeAnimation(forKey: "back")
         l.setAffineTransform(CGAffineTransform(translationX: dx, y: 0))
         CATransaction.commit()
+        guard swiping, let sw = swipeSpec else { return }
+        label.alphaValue = max(0, 1 - abs(dx) / Self.fadeOver)
+        let restart = sw.bool("restart") ?? false
+        var target = dx < 0 ? "next" : (restart ? "restart" : "previous")
+        func width(_ t: String) -> CGFloat { min(measure(swipeText(t)) + 4, bounds.width - 6) }
+        let gap: CGFloat = (swipeSpec?.objs(target).isEmpty ?? true) ? 30 : 48
+        let cur = label.attributedStringValue
+        let curLeft = label.frame.minX, curW = min(label.frame.width, measure(cur))
+        var w = width(target)
+        var px = dx < 0 ? curLeft + curW + gap + dx : curLeft - gap - w + dx
+        var alpha = min(1, abs(dx) / 40)
+        if target == "restart" {
+            let held = curLeft - gap - w + min(dx, Self.land)          // ↶ stops after `land`
+            px = held
+            let h = Self.hitch / 2
+            alpha = min(alpha, 1 - max(0, min(1, (dx - Self.land - h) / h)))
+            if dx > Self.land + Self.hitch {
+                let s = dx - Self.land - Self.hitch
+                target = "previous"
+                let right = held + w
+                w = width(target)
+                px = right - w + s
+                alpha = min(1, s / 40)
+            }
+        }
+        if shownTarget != target {
+            if let old = shownTarget, old != "restart", target != "restart" {
+                let t = CATransition(); t.type = .fade; t.duration = 0.15
+                preview.layer?.add(t, forKey: "swap")
+            }
+            preview.attributedStringValue = swipeText(target)
+            shownTarget = target
+        }
+        let rest = restX(w)
+        landing = (target, px - dx, rest, dx + (rest - px))
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        preview.frame = NSRect(x: px, y: label.frame.minY, width: w, height: label.frame.height)
+        preview.alphaValue = alpha
+        preview.isHidden = false
+        CATransaction.commit()
     }
-    override func dragEnded() {
+
+    private var finishSwipe: (() -> Void)?
+    override func dragEnded(_ dx: CGFloat?) {
         guard let l = label.layer else { return }
+        let wasSwiping = swiping
+        swiping = false
+        if wasSwiping, let dx, abs(dx) > Self.landAt, let g = landing, !preview.isHidden {
+            // landed: the preview slides into place, the line slides on and fades, then the line shows it
+            settling = true
+            let landedText = preview.attributedStringValue
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.3; c.timingFunction = .init(name: .easeOut)
+                preview.animator().setFrameOrigin(NSPoint(x: g.rest, y: preview.frame.minY))
+                preview.animator().alphaValue = 1
+                label.animator().alphaValue = 0
+            }
+            let m = CABasicAnimation(keyPath: "transform.translation.x")
+            m.fromValue = l.affineTransform().tx; m.toValue = g.travel; m.duration = 0.3
+            m.timingFunction = .init(name: .easeOut)
+            l.setAffineTransform(CGAffineTransform(translationX: g.travel, y: 0))
+            l.add(m, forKey: "back")
+            let finish = { [weak self] in
+                guard let self else { return }
+                CATransaction.begin(); CATransaction.setDisableActions(true)
+                l.removeAnimation(forKey: "back"); l.setAffineTransform(.identity)
+                self.label.attributedStringValue = landedText
+                self.placeLabel(width: self.measure(landedText))
+                self.label.alphaValue = 1
+                self.preview.isHidden = true
+                self.layer?.masksToBounds = false
+                CATransaction.commit()
+                self.settling = false
+                // held until the plugin's text changes (an icon, ↶ ⏮ ⏭, never equals it), at most 4 s; if what it
+                // sent while this slid is already the landed text, that is shown now
+                if self.plain == landedText.string { self.lit = -1; self.draw(force: true); self.place() }
+                else if self.changedMeanwhile { self.showSpec(fade: true) }
+                else { self.landed = (landedText.string, Date().addingTimeInterval(4)) }
+                self.changedMeanwhile = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                    guard let self, let ld = self.landed, ld.until <= Date().addingTimeInterval(0.1), !self.swiping else { return }
+                    self.landed = nil
+                    self.showSpec(fade: true)
+                }
+            }
+            finishSwipe = finish
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
+                guard let self, let f = self.finishSwipe else { return }
+                self.finishSwipe = nil; f()
+            }
+            restore = nil
+            return
+        }
+        // back to the middle
         let from = (l.presentation() ?? l).affineTransform()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         l.setAffineTransform(.identity)
@@ -314,7 +492,24 @@ final class TextItem: ItemView {
         a.duration = 0.2
         a.timingFunction = .init(name: .easeOut)
         l.add(a, forKey: "back")
+        guard wasSwiping else { return }
+        NSAnimationContext.runAnimationGroup({ c in
+            c.duration = 0.25
+            label.animator().alphaValue = 1
+            if let g = landing { preview.animator().setFrameOrigin(NSPoint(x: g.start, y: preview.frame.minY)) }
+            preview.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self, !self.swiping else { return }
+            self.preview.isHidden = true
+            self.layer?.masksToBounds = false
+            // back to what the line showed (or what the plugin sent meanwhile)
+            if self.restore != nil || self.changedMeanwhile { self.showSpec(fade: true) }
+            self.restore = nil; self.changedMeanwhile = false
+        })
+        landing = nil
     }
+    /// The swipe preview as drawn now, for the debug dump.
+    var swipeState: String { "preview=\(preview.isHidden || preview.superview == nil ? "-" : "\"\(preview.stringValue)\" x=\(Int(preview.frame.minX)) alpha=\(String(format: "%.2f", preview.alphaValue))") lineAlpha=\(String(format: "%.2f", label.alphaValue)) held=\(landed != nil)" }
     /// The translation the line is drawn with now (0 at rest), for the debug dump.
     var dragOffset: CGFloat { label.layer?.affineTransform().tx ?? 0 }
 }
@@ -493,10 +688,12 @@ final class ProgressItem: ItemView {
     }
     override func apply(_ spec: JSON, old: JSON) {
         super.apply(spec, old: old)
+        // the progress line fades out while paused and back in when playing (LyricsBar's), rather than vanishing
+        if isLine { setAlpha((spec.bool("hidden") ?? false) ? 0 : CGFloat(spec.num("alpha", in: 0...1) ?? 1), animated: !old.isEmpty, duration: 0.35) }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         if isLine {
             track.backgroundColor = NSColor.clear.cgColor
-            fill.backgroundColor = color.withAlphaComponent(0.9).cgColor
+            fill.backgroundColor = color.withAlphaComponent(0.75).cgColor
             fill.cornerRadius = 1
             knob.isHidden = true
         } else {
@@ -680,12 +877,25 @@ final class ItemList {
                 else { container.addSubview(v) }
             }
             specs[id] = s
-            v.isHidden = s.bool("hidden") ?? false
+            let lineProgress = kind == "progress" && s.str("style") != "bar"      // fades instead (ProgressItem)
+            v.isHidden = lineProgress ? false : s.bool("hidden") ?? false
             // an item whose description hasn't changed isn't touched (an `update` re-sends the whole region)
             if prev.isEmpty || !(s as NSDictionary).isEqual(to: prev) { v.apply(s, old: prev) }
+            // what a new description brings in fades in, and what it drops fades out (LyricsBar's 0.2 s when the
+            // controls open over the line), except on the region's first picture
+            if prev.isEmpty && !views.isEmpty && !v.isHidden {
+                let a = v.alphaValue
+                v.alphaValue = 0
+                NSAnimationContext.runAnimationGroup { c in c.duration = 0.2; v.animator().alphaValue = a }
+            }
             next.append(v)
         }
-        for v in old.values { v.removeFromSuperview(); specs[v.id] = nil }
+        for v in old.values {
+            specs[v.id] = nil
+            v.allowedTouchTypes = []
+            NSAnimationContext.runAnimationGroup({ c in c.duration = 0.2; v.animator().alphaValue = 0 },
+                                                 completionHandler: { v.removeFromSuperview() })
+        }
         views = next
     }
 

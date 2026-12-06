@@ -2,7 +2,7 @@
 // three made-up songs with a position that advances, synced lyrics with word timings, a queue and generated
 // artwork. Nothing makes a sound. It exists so GoobBar's media plugin can be built and tested before GoobMusic.
 //
-//   GoobTestSource [--paused] [--latency S] [--no-words] [--quiet] [--queue N] [--claim-id ID] [--hostile] [--speaks N]
+//   GoobTestSource [--paused] [--latency S] [--no-words] [--breaks] [--quiet] [--queue N] [--claim-id ID] [--hostile] [--speaks N]
 //                  [--flood-lyrics N] [--live] [--id-suffix X] [--stopped] [--no-levels] [--kind K]
 //
 // --id-suffix X serves `dev.goob.testsource.X` (named "Test source X"), a second source beside the first, for the
@@ -212,6 +212,13 @@ func queueJSON(offset: Int? = nil, limit: Int = 200) -> JSON {
 let withWords = !args.contains("--no-words")
 func lyricsJSON() -> JSON {
     let t = player.track
+    if args.contains("--breaks"), t.id == "t-1" {
+        // line-synced lyrics as a server sends them (no word timings, no line ends): an intro before the first line,
+        // an empty line and a line that is only "♪" in the middle, as GoobMusic's lyrics for instrumental parts
+        let spec: [(Double, String)] = [(10, "the first words after an intro"), (14, "a second line"), (18, ""),
+                                        (26, "back after an empty line"), (30, "♪"), (38, "back after a note line"), (42, "the last line")]
+        return ["type": "lyrics", "trackId": t.id, "synced": true, "lines": spec.map { ["t": $0.0, "text": $0.1] }, "credit": "GoobBar test data"]
+    }
     let ls: [JSON] = t.lines.map { l in
         var o: JSON = ["t": l.t, "text": l.text]
         if let e = l.end { o["end"] = e }
@@ -489,6 +496,14 @@ UnixSocket.acceptLoop(listener) { fd in
 }
 
 Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in player.tick() }
+// --breaks (line-synced lyrics with an intro, an empty line and a ♪ line, lyricsJSON) also keeps this source the newest active one while it plays, so a consumer following "the one playing
+// with the newest lastActive" shows it even when a real player is playing beside it (Tools/check.sh)
+if args.contains("--breaks") {
+    Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        guard player.playing else { return }
+        player.lastActive = nowMs(); player.onChange?(["state"])
+    }
+}
 
 // Made-up sound levels (the proposed `levels` topic): 16 bands, low to high, at 30 a second while playing. A kick on
 // every beat at 120 bpm in the low bands, a hat on the off-beats in the high ones, and a slow wash in between;

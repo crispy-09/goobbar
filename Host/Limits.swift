@@ -100,6 +100,28 @@ struct DescriptionCleaner {
             } else if let t = s.str("text") {
                 o["text"] = capped(t, bytes)
             }
+            // what a swipe shows beside the line (TextItem): a few plain runs each, from the same budgets
+            if let sw = s.obj("swipe") {
+                var c: JSON = [:]
+                if let r = sw.bool("restart") { c["restart"] = r }
+                for k in ["current", "next", "previous"] {
+                    guard let list = sw.list(k) else { continue }
+                    var runs: [JSON] = [], left = Limits.textBytes
+                    for case let run as JSON in list.prefix(8) {
+                        guard runsLeft > 0, left > 0 else { break }
+                        runsLeft -= 1
+                        let t = capped(run.str("text") ?? "", left)
+                        left -= t.utf8.count
+                        var x: JSON = ["text": t]
+                        if let w = run.str("weight") { x["weight"] = capped(w, 16) }
+                        if let a = run.num("alpha", in: 0...1) { x["alpha"] = a }
+                        if let sz = run.num("size", in: 9...18) { x["size"] = sz }
+                        runs.append(x)
+                    }
+                    c[k] = runs
+                }
+                o["swipe"] = c
+            }
         case "symbol":
             if let n = s.str("name") { o["name"] = capped(n, 64) }
             if let v = s.num("size", in: 6...Limits.symbolSize) { o["size"] = v }

@@ -244,7 +244,7 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
         let id = m["id"] as? String ?? ""
         switch type {
         case "ready": loaded = true
-        case "background": if let v = m["value"] as? String, ["wallpaper", "black"].contains(v) { ConfigStore.shared.c.background = v }
+        case "background": if let v = m["value"] as? String, ["wallpaper", "black", "artwork"].contains(v) { ConfigStore.shared.c.background = v }
         case "menuBarIcon": if let v = m["value"] as? Bool { ConfigStore.shared.c.showMenuBarIcon = v }
         case "barShown":
             if let v = m["value"] as? Bool { if v { app?.takeFromLyricsBar() } else { app?.setBarHidden(true) } }

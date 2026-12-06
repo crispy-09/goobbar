@@ -77,7 +77,7 @@ enum DebugHooks {
                 v.send("dragBegan"); v.dragBegan()
                 for k in 1...10 { let d = dx * CGFloat(k) / 10
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.03 * Double(k)) { v.send("drag", dx: d); v.dragMoved(d) } }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { v.send("dragEnded", dx: dx); v.dragEnded() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { v.send("dragEnded", dx: dx); v.dragEnded(dx) }
             default:
                 let f = Double(w.count > 3 ? w[3] : "0") ?? 0
                 v.emit(["type": "seek", "item": v.id, "fraction": f, "phase": "ended"])
@@ -159,7 +159,7 @@ enum DebugHooks {
             func items(_ l: ItemList, _ indent: String) {
                 for v in l.views {
                     var line = "\(indent)\(v.kind) \(v.id) frame=\(v.frame) hidden=\(v.isHidden)"
-                    if let t = v as? TextItem { line += " text=\"\(t.label.stringValue)\" dx=\(t.dragOffset) label=\(t.label.frame)" }
+                    if let t = v as? TextItem { line += " text=\"\(t.label.stringValue)\" dx=\(t.dragOffset) label=\(t.label.frame) \(t.swipeState)" }
                     if let t = v as? TimeItem { line += " time=\(t.label.stringValue)" }
                     if let p = v as? ProgressItem { line += String(format: " fraction=%.3f", p.fraction) }
                     if let i = v as? ImageItem { line += " image=\(i.image.image != nil)" }
@@ -176,7 +176,7 @@ enum DebugHooks {
         }
         for e in Launcher.shared.available() { s += "launcher \(e.id): \(Launcher.shared.statusText(e.id))\n" }
         s += "problems=\(MediaBridge.shared.problems) refused=\(PluginHost.shared.refused.keys.sorted()) approved=\(cfg.approved.keys.sorted()) denied=\(cfg.denied)\n"
-        s += "presented=\((NSApp.delegate as? App)?.presented ?? false) lockedAway=\((NSApp.delegate as? App)?.lockedAway ?? false)\n"
+        s += "presented=\((NSApp.delegate as? App)?.presented ?? false) lockedAway=\((NSApp.delegate as? App)?.lockedAway ?? false) background=\(((NSApp.delegate as? App)?.wallpaperKey ?? "").prefix(60))\n"
         s += "login=\(SettingsWindow.loginStatus) \(SettingsWindow.shared.debugCounts)\n"
         s += "takeover=\(Takeover.shared.holder?.pluginId ?? "none") priority=\(Takeover.shared.priority) guard=\(bar?.takeoverGuard.superview != nil) guardLabel=\(bar?.takeoverGuard.label.stringValue ?? "") asking=\(AskPanel.shared.isAsking) askOnBar=\(bar?.askShown ?? false) panelOpen=\(AskPanel.shared.panelOpen) askTitle=\(AskPanel.shared.debugTitle)\n"
         s += "folderProblem=\(MediaBridge.shared.folderProblem ?? "none") closedAtAccept=\(PluginHost.shared.closedAtAccept) sessions=\(PluginHost.shared.sessions.count)\n"

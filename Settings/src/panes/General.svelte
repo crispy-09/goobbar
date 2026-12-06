@@ -5,12 +5,12 @@
 </script>
 
 <SettingsPane title="General">
-  <SettingsGroup title="Touch Bar" footer={s.bar.lyricsBar ? 'LyricsBar is running and has the Touch Bar; turning this on takes it.' : 'Off gives the Touch Bar back to the system’s own controls.'}>
+  <SettingsGroup title="Touch Bar" footer={s.bar.lyricsBar ? 'LyricsBar is running and has the Touch Bar; turning this on takes it.' : 'Off gives the Touch Bar back to the system’s own controls. Album Art shows the cover of what plays, and the wallpaper otherwise.'}>
     <SettingsRow title="Show GoobBar on the Touch Bar">
       <Switch checked={!s.bar.hidden && !s.bar.lyricsBar} onchange={(on) => send({ type: 'barShown', value: on })} />
     </SettingsRow>
     <SettingsRow title="Background">
-      <Segmented value={s.background} options={[{ value: 'wallpaper', label: 'Wallpaper' }, { value: 'black', label: 'Black' }]}
+      <Segmented value={s.background} options={[{ value: 'wallpaper', label: 'Wallpaper' }, { value: 'artwork', label: 'Album Art' }, { value: 'black', label: 'Black' }]}
         onchange={(v) => send({ type: 'background', value: v })} />
     </SettingsRow>
   </SettingsGroup>

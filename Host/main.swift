@@ -18,7 +18,14 @@ func blurredWallpaper() -> NSImage? {
     guard let s = screen, let url = NSWorkspace.shared.desktopImageURL(for: s) else { return nil }
     var isDir: ObjCBool = false
     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue,
-          var img = CIImage(contentsOf: url) else { return nil }
+          let img = CIImage(contentsOf: url) else { return nil }
+    return blurredStrip(img)
+}
+
+/// A picture (the wallpaper, or a plugin's album cover) as the bar's background, LyricsBar's way.
+func blurredStrip(_ source: CIImage) -> NSImage? {
+    var img = source
+    guard img.extent.width >= 1, img.extent.height >= 1, img.extent.width.isFinite, img.extent.height.isFinite else { return nil }
     let outW = barSize.width * 2, outH = barSize.height * 2
     img = img.transformed(by: .init(scaleX: outW / img.extent.width, y: outH / img.extent.height))
     img = img.clampedToExtent().applyingGaussianBlur(sigma: 18).cropped(to: CGRect(x: 0, y: 0, width: outW, height: outH))
@@ -352,6 +359,9 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         updateStatusItem()
         MediaBridge.shared.start()
         Launcher.shared.startAll()
+        PluginHost.shared.backgroundChanged = { [weak self] v in
+            self?.pluginBackground = v.map { (key: $0.0, image: $0.1) }; self?.refreshBackground()
+        }
         ThemeWatcher.shared.changed = { t in
             for s in PluginHost.shared.sessions where s.greeted { s.conn.send(t.json) }
             SettingsWindow.shared.push()
@@ -521,8 +531,21 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
     // MARK: background
 
     @objc func wallpaperChanged() { wallpaperKey = ""; refreshBackground() }
+    /// The cover a first-party plugin offers as the background (`background`), for "Album Art".
+    var pluginBackground: (key: String, image: NSImage)?
     func refreshBackground() {
-        if cfg.background != "wallpaper" {
+        if cfg.background == "artwork", let pb = pluginBackground {
+            let key = "art|" + pb.key
+            guard key != wallpaperKey else { return }
+            wallpaperKey = key
+            guard let cg = pb.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            DispatchQueue.global(qos: .utility).async {
+                let img = blurredStrip(CIImage(cgImage: cg))
+                DispatchQueue.main.async { if self.wallpaperKey == key { self.view.setBackground(img) } }
+            }
+            return
+        }
+        if cfg.background == "black" {
             guard wallpaperKey != "black" else { return }
             wallpaperKey = "black"; view.setBackground(nil); return
         }

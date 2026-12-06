@@ -34,7 +34,8 @@ struct Config: Codable {
     var grantsOn: [String: [String]] = [:]
     /// Grants the user turned off, per plugin id.
     var grantsOff: [String: [String]] = [:]
-    /// "wallpaper" (blurred desktop picture) or "black".
+    /// "wallpaper" (blurred desktop picture), "black", or "artwork" (the cover of what plays, blurred, offered by the
+    /// media plugin; the wallpaper when there is none).
     var background = "wallpaper"
     /// The bar is handed back to the regular Touch Bar.
     var barHidden = false

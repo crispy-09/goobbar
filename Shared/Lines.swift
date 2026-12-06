@@ -25,7 +25,7 @@ enum UnixSocket {
         let old = umask(0o177)                    // the socket is created 0600
         let bound = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
         umask(old)
-        guard bound == 0, Darwin.listen(s, 16) == 0 else { close(s); return nil }
+        guard bound == 0, Darwin.listen(s, 128) == 0 else { close(s); return nil }
         chmod(path, 0o600)
         return s
     }
@@ -66,6 +66,12 @@ final class LineConnection {
     private var closed = false               // no more writing: the reader ended, or the socket was shut down
     private var closing = false              // hung up: what is already queued is still sent, nothing new
     private var started = false
+    /// Lines waiting under a key (`sendLatest`): a newer one replaces one not yet written.
+    private var latest: [String: Data] = [:]
+    /// Set when the connection was ended because the other side didn't read what was sent to it (more than
+    /// `maxQueued` messages waiting): not its own fault when the sender was the one producing too much.
+    private var overflowedFlag = false
+    var overflowed: Bool { lock.lock(); defer { lock.unlock() }; return overflowedFlag }
 
     init(fd: Int32, maxQueued: Int = 256) {
         self.fd = fd
@@ -86,17 +92,41 @@ final class LineConnection {
         queued += 1
         let over = queued > maxQueued
         lock.unlock()
-        if over { hangUp(now: true); return }        // it isn't reading: writes may be blocked, so don't wait
+        if over { lock.lock(); overflowedFlag = true; lock.unlock(); hangUp(now: true); return }   // it isn't reading: don't wait
         out.async { [self] in
             defer { lock.lock(); queued -= 1; lock.unlock() }
-            var sent = 0
-            while sent < line.count {
-                if isClosed { return }
-                let n = line.withUnsafeBytes { write(fd, $0.baseAddress! + sent, line.count - sent) }
-                if n < 0 && errno == EINTR { continue }
-                if n <= 0 { hangUp(); return }
-                sent += n
-            }
+            write(line)
+        }
+    }
+
+    /// Sends `obj`, unless a message under the same `key` is still waiting to be written: then that one is replaced
+    /// by this. For values where only the latest matters (a player's state), so a reader that falls behind gets
+    /// the newest value instead of a growing backlog.
+    func sendLatest(_ key: String, _ obj: JSON) {
+        guard JSONSerialization.isValidJSONObject(obj),
+              var line = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return }
+        line.append(0x0A)
+        lock.lock()
+        if closed || closing { lock.unlock(); return }
+        if latest[key] != nil { latest[key] = line; lock.unlock(); return }
+        latest[key] = line
+        queued += 1
+        lock.unlock()
+        out.async { [self] in
+            lock.lock(); let l = latest.removeValue(forKey: key); queued -= 1; lock.unlock()
+            if let l { write(l) }
+        }
+    }
+
+    /// On `out` only.
+    private func write(_ line: Data) {
+        var sent = 0
+        while sent < line.count {
+            if isClosed { return }
+            let n = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + sent, line.count - sent) }
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { hangUp(); return }
+            sent += n
         }
     }
 
@@ -111,12 +141,88 @@ final class LineConnection {
     /// while dropping and once when the sender is disconnected for it.
     var rateLimit: RateLimit?
     var onDropped: ((_ dropped: Int, _ disconnected: Bool) -> Void)?
+    /// Set before `start`: run on the reading thread on each message before it is delivered (cleaning, say).
+    var transform: ((JSON) -> JSON)?
+    /// Set before `start`: messages for which this gives a key are coalesced on the reading thread: only the
+    /// latest under each key is kept, delivered at most once per `interval` seconds, and only that one goes
+    /// through `transform` (off the main thread, so a flood costs a parse each and little else). Other messages wait their
+    /// turn: at most `backlog` of them are on their way to `queue` at once, after which the reading thread waits
+    /// (and so stops reading, which holds the sender back).
+    var coalesce: ((JSON) -> (key: String, interval: Double)?)?
+    var backlog = 64
+    /// Lines at least this long are first looked at with `peek` (a byte scan of the top level) rather than parsed,
+    /// so that a coalesced one that is replaced before its turn is never parsed at all.
+    static let peekFrom = 64 * 1024
+
+    /// The top level of a JSON object line, by scanning its bytes: the `type` (when it is a plain string) and
+    /// whether there is a key `re`. Nil when the line isn't an object or can't be read this simply (escapes in the
+    /// type, say); the caller then parses it in full.
+    static func peek(_ d: Data) -> (type: String, hasRe: Bool)? {
+        d.withUnsafeBytes { (b: UnsafeRawBufferPointer) -> (String, Bool)? in
+            let n = b.count
+            var i = 0
+            func ws() { while i < n, b[i] == 0x20 || b[i] == 0x0A || b[i] == 0x0D || b[i] == 0x09 { i += 1 } }
+            // a string starting at b[i] == '"': returns its raw bytes' range (escapes left as they are) and whether it had any
+            func str() -> (Range<Int>, Bool)? {
+                guard i < n, b[i] == 0x22 else { return nil }
+                i += 1; let start = i; var esc = false
+                while i < n {
+                    if b[i] == 0x5C { esc = true; i += 2; continue }
+                    if b[i] == 0x22 { let r = start..<i; i += 1; return (r, esc) }
+                    i += 1
+                }
+                return nil
+            }
+            func skipValue() -> Bool {
+                ws(); guard i < n else { return false }
+                if b[i] == 0x22 { return str() != nil }
+                if b[i] == 0x7B || b[i] == 0x5B {
+                    var depth = 0
+                    while i < n {
+                        let c = b[i]
+                        if c == 0x22 { guard str() != nil else { return false }; continue }
+                        if c == 0x7B || c == 0x5B { depth += 1 } else if c == 0x7D || c == 0x5D { depth -= 1; if depth == 0 { i += 1; return true } }
+                        i += 1
+                    }
+                    return false
+                }
+                while i < n, b[i] != 0x2C, b[i] != 0x7D { i += 1 }      // number, true, false, null
+                return true
+            }
+            func equals(_ r: Range<Int>, _ s: StaticString) -> Bool {
+                r.count == s.utf8CodeUnitCount && (0..<r.count).allSatisfy { b[r.lowerBound + $0] == s.utf8Start[$0] }
+            }
+            ws(); guard i < n, b[i] == 0x7B else { return nil }
+            i += 1
+            var type: String?, hasRe = false
+            while true {
+                ws(); guard i < n else { return nil }
+                if b[i] == 0x7D { break }
+                guard let (k, kEsc) = str() else { return nil }
+                if kEsc { return nil }                                   // a key written with escapes: parse in full
+                ws(); guard i < n, b[i] == 0x3A else { return nil }; i += 1; ws()
+                if equals(k, "type") {
+                    guard let (v, vEsc) = str(), !vEsc else { return nil }
+                    type = String(decoding: UnsafeRawBufferPointer(rebasing: b[v]), as: UTF8.self)
+                } else {
+                    if equals(k, "re") { hasRe = true }
+                    guard skipValue() else { return nil }
+                }
+                ws(); guard i < n else { return nil }
+                if b[i] == 0x2C { i += 1; continue }
+                if b[i] == 0x7D { break }
+                return nil
+            }
+            return type.map { ($0, hasRe) }
+        }
+    }
 
     /// Reads until the other end goes away or breaks the framing. Messages and the end are delivered on `queue`.
     func start(on queue: DispatchQueue = .main, _ message: @escaping (JSON) -> Void, ended: @escaping () -> Void) {
         lock.lock(); started = true; lock.unlock()
         Thread.detachNewThread { [self] in
             var pending = Data()
+            var scanned = 0                                   // bytes at the start of `pending` known to hold no newline
             var buf = [UInt8](repeating: 0, count: 64 * 1024)
             // token buckets (messages, bytes), refilled from the monotonic clock
             let lim = rateLimit
@@ -124,14 +230,40 @@ final class LineConnection {
             var last = DispatchTime.now().uptimeNanoseconds
             var overSince: UInt64?, lastDrop: UInt64 = 0, lastReport: UInt64 = 0
             var dropped = 0
+            let gate = DispatchSemaphore(value: backlog)
+            let pendingLock = NSLock()
+            var waitingLatest: [String: Any] = [:]          // a parsed message, or a long line's bytes
+            var deliveredAt: [String: UInt64] = [:]
+            let transform = self.transform, coalesce = self.coalesce
+            let latestQueue = DispatchQueue(label: "goob.lines.latest.\(fd)", qos: .utility)
+            func deliverLatest(_ key: String) {
+                pendingLock.lock()
+                let m = waitingLatest.removeValue(forKey: key)
+                deliveredAt[key] = DispatchTime.now().uptimeNanoseconds
+                pendingLock.unlock()
+                var o = m as? JSON
+                if o == nil, let d = m as? Data { o = try? JSONSerialization.jsonObject(with: d) as? JSON }
+                guard let o, o["type"] is String else { return }      // broken after all: dropped (it was peeked at)
+                let t = transform.map { $0(o) } ?? o
+                queue.async { message(t) }
+            }
             reading: while true {
                 let n = read(fd, &buf, buf.count)
                 if n < 0 && errno == EINTR { continue }
                 if n <= 0 { break }
                 pending.append(buf, count: n)
-                // split every complete line out of what has arrived, then drop them from `pending` in one go
-                var cut = pending.startIndex
-                while let nl = pending[cut...].firstIndex(of: 0x0A) {
+                // split every complete line out of what has arrived, then drop them from `pending` in one go; bytes
+                // already searched for a newline aren't searched again (a long line arrives in many reads)
+                let base = pending.startIndex
+                var cut = base
+                while true {
+                    let from = max(cut, base + scanned)
+                    let found: Int? = pending.withUnsafeBytes { p in
+                        let off = from - base
+                        guard off < p.count, let r = memchr(p.baseAddress! + off, 0x0A, p.count - off) else { return nil }
+                        return base + (UnsafeRawPointer(r) - p.baseAddress!)
+                    }
+                    guard let nl = found else { scanned = pending.count; break }
                     let range = cut..<nl
                     cut = nl + 1
                     if range.count > LineConnection.maxLine { break reading }
@@ -151,10 +283,39 @@ final class LineConnection {
                         }
                         tokens -= 1; byteTokens -= Double(range.count)
                     }
-                    guard let o = try? JSONSerialization.jsonObject(with: pending.subdata(in: range)) as? JSON, o["type"] is String else { break reading }
-                    queue.async { message(o) }
+                    // a long line of a coalesced kind is kept unparsed: only the one whose turn comes is parsed
+                    if range.count >= LineConnection.peekFrom, let coalesce, let p = LineConnection.peek(pending.subdata(in: range)),
+                       !p.hasRe, let c = coalesce(["type": p.type]) {
+                        let raw = pending.subdata(in: range)
+                        pendingLock.lock()
+                        let scheduled = waitingLatest[c.key] != nil
+                        waitingLatest[c.key] = raw
+                        let since = Double(DispatchTime.now().uptimeNanoseconds - (deliveredAt[c.key] ?? 0)) / 1e9
+                        pendingLock.unlock()
+                        if !scheduled { latestQueue.asyncAfter(deadline: .now() + max(0, c.interval - since)) { deliverLatest(c.key) } }
+                        continue
+                    }
+                    // in a pool of its own: this thread has no run loop to drain autoreleased objects, which would
+                    // otherwise pile up for as long as the connection lasts
+                    let parsed: JSON? = autoreleasepool { try? JSONSerialization.jsonObject(with: pending.subdata(in: range)) as? JSON }
+                    guard var o = parsed, o["type"] is String else { break reading }
+                    if let c = coalesce?(o) {
+                        pendingLock.lock()
+                        let scheduled = waitingLatest[c.key] != nil
+                        waitingLatest[c.key] = o
+                        let since = Double(DispatchTime.now().uptimeNanoseconds - (deliveredAt[c.key] ?? 0)) / 1e9
+                        pendingLock.unlock()
+                        if !scheduled {
+                            let wait = max(0, c.interval - since)
+                            latestQueue.asyncAfter(deadline: .now() + wait) { deliverLatest(c.key) }
+                        }
+                        continue
+                    }
+                    if let transform { o = transform(o) }
+                    gate.wait()
+                    queue.async { message(o); gate.signal() }
                 }
-                if cut > pending.startIndex { pending.removeSubrange(pending.startIndex..<cut) }
+                if cut > base { pending.removeSubrange(base..<cut); scanned = max(0, scanned - (cut - base)) }
                 if pending.count > LineConnection.maxLine { break }          // no newline within 1 MiB
             }
             lock.lock(); closed = true; lock.unlock()

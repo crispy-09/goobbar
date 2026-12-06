@@ -83,6 +83,39 @@ enum Trust {
         return satisfies(code, requirement)
     }
 
+    /// The requirement a first-party program (`id`, this program's team) satisfies, or nil without a Team ID.
+    static func firstParty(_ id: String) -> String? {
+        guard let team, id.range(of: "^[A-Za-z0-9.-]+$", options: .regularExpression) != nil else { return nil }
+        return "anchor apple generic and identifier \"\(id)\" and certificate leaf[subject.OU] = \"\(team)\""
+    }
+
+    /// Whether the code in the file at `url` (a bundle, with everything nested in it, or a program) is intact and
+    /// satisfies `requirement`: for programs the host is about to start, checked before they run.
+    static func file(at url: URL, satisfies requirement: String) -> Bool {
+        var st: SecStaticCode?, req: SecRequirement?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &st) == errSecSuccess, let st,
+              SecRequirementCreateWithString(requirement as CFString, [], &req) == errSecSuccess, let req else { return false }
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        return SecStaticCodeCheckValidity(st, flags, req) == errSecSuccess
+    }
+
+    /// Whether the peer is Apple's own code (an interpreter, a system tool): never offered for approval, since
+    /// allowing it would allow every script it runs.
+    static func peerIsApple(_ fd: Int32) -> Bool { peer(of: fd, satisfies: "anchor apple") }
+
+    /// The peer's process id (cheap; used only to pace connections, never to trust anything).
+    static func peerPid(_ fd: Int32) -> pid_t {
+        var pid: pid_t = 0
+        var len = socklen_t(MemoryLayout<pid_t>.size)
+        let SOL_LOCAL: Int32 = 0, LOCAL_PEERPID: Int32 = 0x002
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0 ? pid : -1
+    }
+
+    /// A plugin id that may be listed for approval: reverse-DNS, at most 128 bytes.
+    static func listableId(_ id: String) -> Bool {
+        id.utf8.count <= 128 && id.range(of: "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$", options: .regularExpression) != nil
+    }
+
     private static func satisfies(_ code: SecCode, _ text: String) -> Bool {
         var req: SecRequirement?
         guard SecRequirementCreateWithString(text as CFString, [], &req) == errSecSuccess, let req else { return false }
@@ -165,17 +198,22 @@ enum GoobRuntime {
         identifiers.contains { id == $0 || id.hasPrefix($0 + ".") }
     }
 
-    static func folder() -> URL? {
-        guard let team = Trust.team,
-              let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "\(team).dev.goob") else { return nil }
-        let run = base.appendingPathComponent("run", isDirectory: true)
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: run.path) {
-            try? fm.createDirectory(at: run, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    static func folder() -> URL? { folderOrProblem().url }
+
+    /// The runtime folder, or why there is none, in words for the user.
+    static func folderOrProblem() -> (url: URL?, problem: String?) {
+        guard let team = Trust.team else { return (nil, "This copy isn't signed by a developer, so it can't check other Goob apps and won't connect to them") }
+        guard let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "\(team).dev.goob") else {
+            return (nil, "The Goob runtime folder isn't available (this copy lacks the App Group entitlement)")
         }
-        // Found as a symbolic link, with another owner or with wider permissions: not used (the contract's rule).
+        let run = base.appendingPathComponent("run", isDirectory: true)
         var st = stat()
-        guard lstat(run.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR, st.st_uid == getuid(), st.st_mode & 0o077 == 0 else { return nil }
-        return run
+        if lstat(run.path, &st) != 0 { mkdir(run.path, 0o700) }               // "exists" from a race is fine
+        // Found as a symbolic link, with another owner or with wider permissions: not used (the contract's rule).
+        guard lstat(run.path, &st) == 0 else { return (nil, "The Goob runtime folder couldn't be made") }
+        guard st.st_mode & S_IFMT == S_IFDIR, st.st_uid == getuid(), st.st_mode & 0o077 == 0 else {
+            return (nil, "The Goob runtime folder isn't usable (a link, another owner, or open to others): \(run.path)")
+        }
+        return (run, nil)
     }
 }

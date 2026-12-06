@@ -3,6 +3,7 @@
 // nothing that moves every frame marks a view for layout (layers are moved with actions off), colours are baked
 // into symbols, and hold timers run in the .common run loop mode so they fire while a touch is tracked.
 import AppKit
+import IOSurface
 
 // MARK: - Helpers
 
@@ -562,9 +563,25 @@ final class SurfaceItem: ItemView {
     }
     required init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ p: NSPoint) -> NSView? { behind || gestures.isEmpty ? nil : super.hitTest(p) }
-    func show(_ img: CGImage) {
+    /// Two IOSurfaces taken in turn: a frame is copied into the one not on screen and handed to the layer as is,
+    /// so Core Animation neither converts nor copies it again (a CGImage was colour-converted on every commit:
+    /// about 6 % of a core at 30 frames a second for the whole bar).
+    private var shown: [IOSurface] = []
+    private var next = 0
+    func show(_ src: UnsafeRawPointer, width: Int, height: Int, stride: Int) {
+        if shown.first.map({ $0.width != width || $0.height != height }) ?? true {
+            let props: [IOSurfacePropertyKey: Any] = [.width: width, .height: height, .bytesPerElement: 4, .pixelFormat: 0x42475241 /* 'BGRA' */]
+            shown = (0..<2).compactMap { _ in IOSurface(properties: props) }
+            guard shown.count == 2 else { shown = []; return }
+        }
+        let s = shown[next]; next ^= 1
+        s.lock(options: [], seed: nil)
+        let dst = s.baseAddress, ds = s.bytesPerRow
+        if ds == stride { memcpy(dst, src, stride * height) }
+        else { for y in 0..<height { memcpy(dst + y * ds, src + y * stride, min(ds, stride)) } }
+        s.unlock(options: [], seed: nil)
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        layer?.contents = img
+        layer?.contents = s
         CATransaction.commit()
     }
     override func fitWidth() -> CGFloat { CGFloat(spec.num("pixelWidth", in: 0...4000) ?? 0) / 2 }

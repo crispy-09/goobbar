@@ -266,16 +266,10 @@ final class PluginSession {
 
     private func frame(_ m: JSON) {
         guard let item = m.str("item"), let sf = surfaces[item], let b = clampedInt(m.num("buffer"), -1, 99), b >= 0, b < sf.buffers else { return }
-        // the buffer is the host's until it is released: copied here, then given back at once
-        let off = b * sf.stride * sf.height
-        let data = Data(bytes: sf.base + off, count: sf.stride * sf.height)
+        // the buffer is the host's until it is released: copied to the screen here, then given back at once
+        let src = UnsafeRawPointer(sf.base + b * sf.stride * sf.height)
+        for v in allViews(view.list) where v.id == item { (v as? SurfaceItem)?.show(src, width: sf.width, height: sf.height, stride: sf.stride) }
         conn.send(["type": "released", "item": item, "buffer": b])
-        guard let provider = CGDataProvider(data: data as CFData),
-              let img = CGImage(width: sf.width, height: sf.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: sf.stride,
-                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
-                                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return }
-        for v in allViews(view.list) where v.id == item { (v as? SurfaceItem)?.show(img) }
         framesShown += 1
     }
 

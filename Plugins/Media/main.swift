@@ -311,7 +311,8 @@ func describe() -> [JSON] {
         items.append(["kind": "progress", "id": "pos", "style": "line", "clock": clock, "hidden": !s.playing, "color": accent])
     }
     if viz == "behind", s.capabilities.contains("levels") {
-        items.insert(["kind": "surface", "id": "viz", "place": "behind", "pixelWidth": Int(regionWidth * 2), "pixelHeight": 60], at: 0)
+        // one pixel a point across (the bars are whole points wide anyway), two down: half the bytes of a full frame
+        items.insert(["kind": "surface", "id": "viz", "place": "behind", "pixelWidth": Int(regionWidth), "pixelHeight": 60], at: 0)
     }
     return items
 }
@@ -562,17 +563,20 @@ final class Visualiser {
     private var item: (id: String, w: Int, h: Int, bars: Int)? {
         guard mode == .line, let s = sources[shownId ?? ""], s.capabilities.contains("levels"), s.track != nil else { return nil }
         switch pick("visualiser") {
-        case "behind": return ("viz", Int(regionWidth * 2), 60, 48)
+        case "behind": return ("viz", Int(regionWidth), 60, 48)
         case "compact": return ("vizc", 60, 44, 5)
         default: return nil
         }
     }
 
-    func reset() { surfaces = [:]; asked = []; current = []; target = []; timer?.invalidate(); timer = nil; drewEmpty = true }
+    func reset() { contexts = [:]; surfaces = [:]; asked = []; current = []; target = []; timer?.invalidate(); timer = nil; drewEmpty = true }
 
+    /// Frames are drawn as levels arrive (about 30 a second), so there is no timer of its own while music plays;
+    /// the timer only lets the bars fall when the levels stop coming.
     func levels(_ bands: [Double]) {
         target = bands
         lastLevels = Date()
+        if item != nil, visible, plugin.connected { frame() }
         update()
     }
 
@@ -580,17 +584,17 @@ final class Visualiser {
 
     /// Starts or stops the drawing timer (30 a second while something moves).
     func update() {
-        let playing = sources[shownId ?? ""]?.playing ?? false
-        let want = item != nil && visible && plugin.connected && (playing || !drewEmpty)
+        let fresh = Date().timeIntervalSince(lastLevels) < 0.15
+        let want = item != nil && visible && plugin.connected && !fresh && !drewEmpty
         if want, timer == nil {
-            let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame() }
+            let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame(); self?.update() }
             RunLoop.main.add(t, forMode: .common)
             timer = t
         } else if !want, let t = timer { t.invalidate(); timer = nil }
     }
 
     private func frame() {
-        guard let it = item else { update(); return }
+        guard let it = item else { return }
         guard let sf = surfaces[it.id], sf.width == it.w, sf.height == it.h else {
             if !asked.contains(it.id) {
                 asked.insert(it.id)
@@ -614,40 +618,48 @@ final class Visualiser {
         if current.count != it.bars { current = Array(repeating: 0, count: it.bars) }
         for i in 0..<it.bars { let n = resampled[i]; current[i] = n > current[i] ? n : current[i] * 0.78 + n * 0.22 }
         let empty = current.allSatisfy { $0 < 0.01 }
-        if empty && drewEmpty { update(); return }
+        if empty && drewEmpty { return }
         guard let b = sf.free.min() else { return }          // the host still has both: skip this frame
         draw(into: sf, buffer: b, bars: it.bars, compact: it.id == "vizc")
         plugin.frame(sf, buffer: b)
         drewEmpty = empty
-        if empty { update() }
     }
 
+    /// One bitmap context per buffer, made once.
+    private var contexts: [String: CGContext] = [:]
+    private let space = CGColorSpace(name: CGColorSpace.sRGB)!
+
     private func draw(into sf: GoobBarPlugin.Surface, buffer b: Int, bars: Int, compact: Bool) {
-        guard let ctx = CGContext(data: sf.buffer(b), width: sf.width, height: sf.height, bitsPerComponent: 8, bytesPerRow: sf.stride,
-                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return }
+        let key = "\(sf.item)/\(b)/\(sf.width)x\(sf.height)"
+        if contexts[key] == nil {
+            contexts = contexts.filter { $0.key.hasPrefix(sf.item + "/") && $0.key.hasSuffix("/\(sf.width)x\(sf.height)") }
+            contexts[key] = CGContext(data: sf.buffer(b), width: sf.width, height: sf.height, bitsPerComponent: 8, bytesPerRow: sf.stride, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            contexts[key]?.setShouldAntialias(false)
+        }
+        guard let ctx = contexts[key] else { return }
         ctx.clear(CGRect(x: 0, y: 0, width: sf.width, height: sf.height))
         let v = UInt32(accent.dropFirst(), radix: 16) ?? 0xffffff
-        let colour = CGColor(srgbRed: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255,
-                             alpha: compact ? 1 : 0.3)
-        ctx.setFillColor(colour)
+        ctx.setFillColor(CGColor(srgbRed: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255, blue: CGFloat(v & 0xff) / 255,
+                                 alpha: compact ? 1 : 0.3))
         let w = CGFloat(sf.width), h = CGFloat(sf.height)
+        var rects: [CGRect] = []
         if compact {
-            // five bars of 3 pt with 2 pt between, centred, at least 3 pt tall (LyricsBar's compact style)
-            let bw: CGFloat = 6, gap: CGFloat = 4, total = CGFloat(bars) * bw + CGFloat(bars - 1) * gap, x0 = (w - total) / 2
+            // five bars of 3 pt with 2 pt between, centred, at least 3 pt tall (LyricsBar's compact style; 2 px a point)
+            let bw: CGFloat = 6, gap: CGFloat = 4, total = CGFloat(bars) * bw + CGFloat(bars - 1) * gap, x0 = ((w - total) / 2).rounded()
             for i in 0..<bars {
-                let bh = max(6, CGFloat(current[i]) * (h - 8))
-                ctx.addPath(CGPath(roundedRect: CGRect(x: x0 + CGFloat(i) * (bw + gap), y: (h - bh) / 2, width: bw, height: bh), cornerWidth: 2, cornerHeight: 2, transform: nil))
+                let bh = (max(6, CGFloat(current[i]) * (h - 8)) / 2).rounded() * 2
+                rects.append(CGRect(x: x0 + CGFloat(i) * (bw + gap), y: (h - bh) / 2, width: bw, height: bh))
             }
         } else {
-            // 48 bars across the region from the bottom edge, 55 % of each slot wide (LyricsBar's background style)
-            let slot = w / CGFloat(bars), bw = max(4, slot * 0.55)
+            // 48 bars across the region from the bottom edge, 55 % of each slot wide (LyricsBar's background style;
+            // 1 px a point across, 2 down)
+            let slot = w / CGFloat(bars), bw = max(2, (slot * 0.55).rounded())
             for i in 0..<bars where current[i] >= 0.02 {
-                let bh = max(3, CGFloat(current[i]) * h)
-                ctx.addPath(CGPath(roundedRect: CGRect(x: CGFloat(i) * slot + (slot - bw) / 2, y: 0, width: bw, height: bh), cornerWidth: 3, cornerHeight: 3, transform: nil))
+                rects.append(CGRect(x: (CGFloat(i) * slot + (slot - bw) / 2).rounded(), y: 0, width: bw, height: max(3, (CGFloat(current[i]) * h).rounded())))
             }
         }
-        ctx.fillPath()
+        ctx.fill(rects)
     }
 }
 

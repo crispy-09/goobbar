@@ -349,6 +349,14 @@ after=$(hook dump | grep -E '^dev.goob.bar.media ' | sed -n 's/.* frame=\(([^)]*
 expect "[[ '$before' == '$after' && '$sbefore' == '$safter' ]] && strip | grep -q 'hidden=false covered=false' && [[ \"\$(hook finger 985 look)\" == 'strip library' ]]" "afterwards the media region and the strip are as before ($after, strip $safter)"
 kill $WP 2>/dev/null
 
+print "== 17: the visualiser's sensitivity"
+line() { hook dump | grep '^  text line' | sed 's/.*text="\([^"]*\)".*/\1/' }
+for i in {1..60}; do [[ -n "$(line)" ]] && break; sleep 0.25; done          # the controls folded back to the line
+expect "hook dump | grep '^settings' | head -1 | grep -q '\"vizSensitivity\": \"medium\"'" "Visualiser Sensitivity is Medium by default"
+f1=$(hook dump | grep '^dev.goob.bar.media ' | sed -n 's/.*framesShown=\([0-9]*\).*/\1/p'); sleep 1
+f2=$(hook dump | grep '^dev.goob.bar.media ' | sed -n 's/.*framesShown=\([0-9]*\).*/\1/p')
+expect "(( f2 - f1 > 10 ))" "the visualiser still moves at Medium ($((f2 - f1)) frames in 1 s)"
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

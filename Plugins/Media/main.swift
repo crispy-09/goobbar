@@ -38,6 +38,8 @@ plugin.settings = [
     toggle("upNext", "Next Song Near the End", true, section: "Lyrics"),
     toggle("progress", "Progress Line", true, section: "Bar"),
     choice("visualiser", "Visualiser", "behind", [("off", "Off"), ("behind", "Behind the Line"), ("compact", "Beside the Cover")], section: "Bar"),
+    // how strongly the bars answer the levels: Medium (the default) keeps quiet passages low and moves more calmly
+    choice("vizSensitivity", "Visualiser Sensitivity", "medium", [("low", "Low"), ("medium", "Medium"), ("high", "High")], section: "Bar"),
     toggle("artColour", "Colour From the Artwork", false, section: "Bar"),
     choice("paused", "While Paused", "lyrics", [("lyrics", "The Line"), ("title", "Title and Artist"), ("controls", "Controls")], section: "Bar"),
     choice("coverPaused", "Cover While Paused", "10", [("10", "Dims After 10 s"), ("60", "Dims After a Minute"), ("never", "Stays")], section: "Bar"),
@@ -817,6 +819,20 @@ final class Visualiser {
 
     func released(_ item: String, _ b: Int) { surfaces[item]?.free.insert(b) }
 
+    /// Visualiser Sensitivity: how a level (0–1, from the source, whatever the Mac's volume) becomes a bar's height.
+    /// `gain` and `curve` shape it (a curve above 1 keeps quiet passages low and leaves the loud ones tall), `attack`
+    /// is how much of the way up a bar goes each frame (30 a second), `decay` how much of its height it keeps on the
+    /// way down. High is the bar as it was first made: the level as it comes, up at once.
+    struct Response { let gain, curve, attack, decay: Double }
+    static func response(_ v: String) -> Response {
+        switch v {
+        case "high": return Response(gain: 1, curve: 1, attack: 1, decay: 0.78)
+        case "low": return Response(gain: 0.9, curve: 1.5, attack: 0.5, decay: 0.85)
+        default: return Response(gain: 1, curve: 1.2, attack: 0.7, decay: 0.81)
+        }
+    }
+    static func shape(_ level: Double, _ k: Response) -> Double { pow(max(0, min(1, level * k.gain)), k.curve) }
+
     /// Starts or stops the drawing timer (30 a second while something moves).
     func update() {
         let fresh = Date().timeIntervalSince(lastLevels) < 0.15
@@ -851,7 +867,11 @@ final class Visualiser {
             return src[lo] * (1 - f) + src[hi] * f
         }
         if current.count != it.bars { current = Array(repeating: 0, count: it.bars) }
-        for i in 0..<it.bars { let n = resampled[i]; current[i] = n > current[i] ? n : current[i] * 0.78 + n * 0.22 }
+        let k = Self.response(pick("vizSensitivity"))
+        for i in 0..<it.bars {
+            let n = Self.shape(resampled[i], k)
+            current[i] = n > current[i] ? current[i] + (n - current[i]) * k.attack : current[i] * k.decay + n * (1 - k.decay)
+        }
         let empty = current.allSatisfy { $0 < 0.01 }
         if empty && drewEmpty { return }
         guard let b = sf.free.min() else { return }          // the host still has both: skip this frame

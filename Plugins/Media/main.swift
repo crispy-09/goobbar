@@ -41,7 +41,10 @@ plugin.settings = [
     // how strongly the bars answer the levels: Medium (the default) keeps quiet passages low and moves more calmly
     choice("vizSensitivity", "Visualiser Sensitivity", "medium", [("low", "Low"), ("medium", "Medium"), ("high", "High")], section: "Bar"),
     toggle("artColour", "Colour From the Artwork", false, section: "Bar"),
-    choice("paused", "While Paused", "lyrics", [("lyrics", "The Line"), ("title", "Title and Artist"), ("controls", "Controls")], section: "Bar"),
+    // LyricsBar's: 2 s after a pause the line gives way to the title and artist (pushed up, as every change), and
+    // the lyric line comes back on play. Only a value the user chose is stored by the host, so a bar that never
+    // set this follows the default, and a choice made (The Line) is kept.
+    choice("paused", "While Paused", "title", [("title", "Title and Artist"), ("lyrics", "The Line"), ("controls", "Controls")], section: "Bar"),
     choice("coverPaused", "Cover While Paused", "10", [("10", "Dims After 10 s"), ("60", "Dims After a Minute"), ("never", "Stays")], section: "Bar"),
     choice("tap", "Tap on the Line", "pause", [("pause", "Play or Pause"), ("controls", "Show Controls"), ("none", "Nothing")], section: "Bar"),
     choice("hold", "Hold on the Line", "controls", [("controls", "Show Controls"), ("pause", "Play or Pause"), ("none", "Nothing")], section: "Bar"),

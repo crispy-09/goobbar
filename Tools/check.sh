@@ -349,13 +349,22 @@ after=$(hook dump | grep -E '^dev.goob.bar.media ' | sed -n 's/.* frame=\(([^)]*
 expect "[[ '$before' == '$after' && '$sbefore' == '$safter' ]] && strip | grep -q 'hidden=false covered=false' && [[ \"\$(hook finger 985 look)\" == 'strip library' ]]" "afterwards the media region and the strip are as before ($after, strip $safter)"
 kill $WP 2>/dev/null
 
-print "== 17: the visualiser's sensitivity"
+print "== 17: the visualiser's sensitivity, and the media plugin while paused (title and artist by default)"
 line() { hook dump | grep '^  text line' | sed 's/.*text="\([^"]*\)".*/\1/' }
 for i in {1..60}; do [[ -n "$(line)" ]] && break; sleep 0.25; done          # the controls folded back to the line
 expect "hook dump | grep '^settings' | head -1 | grep -q '\"vizSensitivity\": \"medium\"'" "Visualiser Sensitivity is Medium by default"
 f1=$(hook dump | grep '^dev.goob.bar.media ' | sed -n 's/.*framesShown=\([0-9]*\).*/\1/p'); sleep 1
 f2=$(hook dump | grep '^dev.goob.bar.media ' | sed -n 's/.*framesShown=\([0-9]*\).*/\1/p')
 expect "(( f2 - f1 > 10 ))" "the visualiser still moves at Medium ($((f2 - f1)) frames in 1 s)"
+expect "hook dump | grep '^settings' | head -1 | grep -q '\"paused\": \"title\"'" "While Paused is Title and Artist by default"
+playing=$(line); hook tap media line > /dev/null; sleep 2.7; paused=$(line)
+hook tap media line > /dev/null; sleep 0.6; resumed=$(line)
+# (the title and artist are one line with three spaces between them; a lyric line has none)
+expect "[[ \$paused == *'   '* && -n \$resumed && \$resumed != *'   '* || \$playing == *'   '* ]]" "paused, the line becomes the title and artist (\"$paused\"); played again, the lyric line comes back (\"$resumed\")"
+hook set media paused lyrics > /dev/null; sleep 0.3
+hook tap media line > /dev/null; sleep 2.7; kept=$(line); hook tap media line > /dev/null
+expect "[[ \$kept != *'   '* || \$playing == *'   '* ]]" "a stored choice of The Line is kept (\"$kept\")"
+hook set media paused title > /dev/null
 
 alive || fail "the host is still running at the end"
 print

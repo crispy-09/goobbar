@@ -42,20 +42,8 @@ So what matters isn't the file being replaced but the **code directory** changin
 
 **A reliable test** changes the code directory on purpose: re-sign the running program with an extra option (`--options runtime,library`), or rebuild it after a code change, then make the other side open a new connection. The contract could say "whose code changed on disk" instead of "whose file was replaced". Not tried: modifying the file in place (same inode) while it runs, which macOS may answer by killing the process when it next pages in code.
 
-## Proposed: sound levels for visualisers (`levels`)
+## Accepted: sound levels, like, queue edits, derived theme colours (GoobKit 3c749e9, c7c2560)
 
-GoobBar's visualiser should only move with the real sound. The plugin (or the host) can't measure it honestly by itself: a Core Audio process tap needs the "Screen & System Audio Recording" permission, which would make the Touch Bar app ask to record everything the Mac plays, and it would still not know which player the levels belong to. The player already has the samples, so the smallest addition is for the source to send them.
+The two proposals made here are in the contracts now, in a fuller form: the `levels` capability and topic (media-source.md, "Sound levels": `at` is when the sound reaches the output, 8–64 bands, at most 30 a second, a final all-zero message that may itself be dropped, "playing" means `playback: playing`, not `buffering`), together with `like` (`state.track.liked`, `setLiked` with `trackId`) and `queueEdit` (`moveQueueItem`, `removeQueueItem`, `clearQueue`; a `to` outside the queue is `invalid`); and for the theme, the `derived` block in `theme.json` (theme.md, "Apps that can't run the palette code"). GoobBar follows them as written (README, "Colours"; docs/plugin-protocol.md, `media.levels`), and its LCh approximation is gone: without a matching `derived` block it uses its own accent. The test source implements all three media capabilities.
 
-- **Capability** `levels`: the source can send sound levels.
-- **Subscribe** with `"topics": [..., "levels"]`; a source sends them **only while a consumer is subscribed to `levels` and the source is playing**, and stops (one last all-zero message, or simply nothing) when paused.
-- **Event** `{"type": "levels", "at": 1764712345123, "bands": [0.0–1.0, …]}`: `at` is the Unix ms the levels belong to at the speaker (so a consumer can line them up with `outputLatency` the way it lines up lyrics), `bands` at most 64 numbers from low to high frequency, each 0–1 on a scale the source chooses to look right (e.g. dB from −60 to 0 mapped to 0–1). About 30 a second; a consumer must cope with fewer.
-- **Never stored or forwarded** by consumers beyond showing them; not part of `getState`.
-- Cost: 30 short lines a second only while someone is watching. GoobBar subscribes a source to `levels` only while one of its plugins subscribes to `media.levels`, and passes on only the latest to each plugin.
-
-Built against GoobBar's test source (`levels` with 16 made-up bands at 30 a second) and the media plugin's visualiser. GoobMusic doesn't offer it yet (its player is mpv; mpv's `lavfi` `astats`/`showfreqs` filters or a tap on its PCM output are the likely ways), so the visualiser stays hidden with GoobMusic, as it should.
-
-## The theme contract from Swift (for `theme.md`)
-
-GoobBar reads `theme.json` as `contracts/theme.md` says, but **there is no Swift `paletteFromSeed`**, so a native app can't derive the same `accent-text` as the web apps. GoobBar approximates the dark `accent-text` in CIE LCh (seed's hue, chroma at most 62, lightness 72–85); it is close to HCT tone 80 but not the same colour. Either of these would make native apps exact: the writer of `theme.json` also writes the derived accents (`"derived": {"dark": {"accent-text": "#…"}, "light": {…}}`), or GoobKit ships a small Swift port of `paletteFromSeed`. The first is smaller and also serves matugen-style writers.
-
-Also: when `source` is `wallpaper` and no app has written a `seed`, each app has to work out the wallpaper colour itself, and two apps will round differently. GoobBar uses its own approximation in that case and never writes the file.
+Still open from GoobBar's side: nothing. A small note: the contract's example of a native app with `source: external` (take the roles straight from `external.json`, `derived` only for roles the file leaves out) is what GoobBar does; it also rejects a file colour with less than 4.5:1 contrast on black and then falls back to `derived`, which the contract doesn't say either way.

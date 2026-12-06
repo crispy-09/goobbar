@@ -166,7 +166,7 @@ The Touch Bar has no keyboard, so a plugin that needs a line of text from the us
 3. Return or the send button sends `{"type": "answer", "text": "…"}` (at most 1000 bytes; no more than that can be typed). Escape, ✕, another window taking the keyboard (a click elsewhere, ⌘Tab), the screen locking, the display going to sleep, the bar being handed back (LyricsBar starting, the regular Touch Bar chosen), or `seconds` (10–300, default 120) passing answers `error` with code `cancelled` or `timeout`. Nothing typed is kept, and the app that was in front before is activated again, except when the user went to another app or window themselves: the one they chose keeps the keyboard.
 4. **Limits:** one question at a time (another plugin's `ask` meanwhile gets `busy`); at most one `ask` per plugin every 10 s; after a question is turned down or times out, that plugin gets `busy` for 30 s. Turning the `ask` grant off, or the plugin going away, takes its question away (`cancelled`), also while it is being typed. While the screen is locked the bar is down: a waiting question isn't shown until it is unlocked, and none goes to typing.
 
-The keystrokes go to the host's text view, never to the plugin, which only gets the final text. The Swift SDK: `ask(prompt:placeholder:text:seconds:after:)` with a callback that gets the text or nil.
+The keystrokes go to the host's text view, never to the plugin, which only gets the final text. The Swift SDK: `ask(prompt:placeholder:text:seconds:after:)` with a callback that gets the text or nil; it clamps `seconds` to 10–300 as the host does and waits that long and 5 s more, so a late answer is never dropped (a plugin speaking the protocol itself should wait as long).
 
 ## Describing what to show
 

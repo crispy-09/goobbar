@@ -197,6 +197,12 @@ leave 1
 expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'typing=false key=false' && [[ \$(hook front) == com.apple.finder ]]" "leaving later cancels, and the app the user went to stays in front (the one before isn't brought back)"
 kill $RP 2>/dev/null
 [[ "$prev" == com.* || "$prev" == org.* ]] && open -b "$prev"; sleep 0.5
+# the SDK waits for an answer as long as the host holds the question: asked for 2 s, held for the least, 10 s
+hook takeoverforget > /dev/null; hook askforget > /dev/null
+"$B/GoobProbeFirstParty" banner normal 20 hold ask short > "$H/rp.log" 2>&1 & RP=$!
+waitfor "$H/rp.log" "takeover normal: true"; sleep 8; hook answer "hi" > /dev/null; sleep 0.5
+expect "grep -q 'answer: 2 bytes' '$H/rp.log'" "an answer 8 s into a question asked for 2 s (held for 10) reaches the plugin through the SDK"
+kill $RP 2>/dev/null
 hook grant dev.goob.probe ask off > /dev/null
 
 print "== 5: settings window"

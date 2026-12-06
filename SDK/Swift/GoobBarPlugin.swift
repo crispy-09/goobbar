@@ -244,9 +244,12 @@ final class GoobBarPlugin {
     /// the item whose press led to this question (the plugin's own Reply button); for GoobBar's own plugins an `ask`
     /// right after a press on that item goes straight to typing.
     func ask(prompt: String, placeholder: String = "", text: String = "", seconds: Double = 120, after: String? = nil, _ done: @escaping (String?) -> Void) {
-        var m: JSON = ["type": "ask", "prompt": prompt, "placeholder": placeholder, "text": text, "seconds": seconds]
+        // the host holds a question for 10–300 s (a number outside that is clamped there): the answer is waited for
+        // as long as the host can take, and a little more
+        let held = seconds.isFinite ? min(300, max(10, seconds)) : 120
+        var m: JSON = ["type": "ask", "prompt": prompt, "placeholder": placeholder, "text": text, "seconds": held]
         if let after { m["after"] = after }
-        request(m, timeout: seconds + 5) { r in
+        request(m, timeout: held + 5) { r in
             done(r.str("type") == "answer" ? r.str("text") : nil)
         }
     }

@@ -3,18 +3,23 @@
 // artwork. Nothing makes a sound. It exists so GoobBar's media plugin can be built and tested before GoobMusic.
 //
 //   GoobTestSource [--paused] [--latency S] [--no-words] [--quiet] [--queue N] [--claim-id ID] [--hostile] [--speaks N]
+//                  [--flood-lyrics N] [--live]
 //
 // --queue N makes the queue N items long (the three songs over and over), to exercise the 200-item window,
 // getQueue paging and playQueueItem.
 // --claim-id names another id in `welcome` than its descriptor has (the host must refuse it); --hostile sends
 // out-of-range numbers and over-long text in `state` and `lyrics` (the host must clean them, not crash).
+// --flood-lyrics N sends every subscribed consumer N `lyrics` messages of about 1 MB a second, on top of the normal
+// ones (the host must keep only the latest, stay responsive, and not pass the flood on to its plugins).
 //
 // It is a development tool: it isn't shipped inside GoobBar, and the host only knows its identifier in
 // development builds.
 import AppKit
 
 let sourceId = "dev.goob.testsource"
-let consumersAllowed = ["dev.goob.bar", "dev.gooblink.mac"]
+/// The consumers allowed (checked by signature), each with the name a refusal names it by: the source refuses
+/// before `hello`, so it has no name from the consumer itself (contract, "After an update, restart").
+let consumersAllowed = ["dev.goob.bar": "GoobBar", "dev.gooblink.mac": "GoobLink"]
 let claimedId: String = { if let i = CommandLine.arguments.firstIndex(of: "--claim-id"), i + 1 < CommandLine.arguments.count { return CommandLine.arguments[i + 1] }; return sourceId }()
 let hostile = CommandLine.arguments.contains("--hostile")
 let args = CommandLine.arguments
@@ -113,9 +118,12 @@ let player = Player()
 
 // MARK: - Messages
 
+/// --live: plays as a live stream would look: `duration: null`, and nothing in the queue playing (`current: null`).
+let live = args.contains("--live")
+
 func trackJSON(_ t: Track) -> JSON {
     ["id": t.id, "title": t.title, "artist": t.artist, "album": t.album, "albumArtist": t.artist,
-     "duration": t.duration, "artwork": ["id": t.artId, "mime": "image/png"]]
+     "duration": live ? NSNull() : t.duration, "artwork": ["id": t.artId, "mime": "image/png"]]
 }
 
 func stateJSON() -> JSON {
@@ -145,7 +153,7 @@ func queueJSON(offset: Int? = nil, limit: Int = 200) -> JSON {
     let end = min(q.count, start + max(0, min(200, limit)))
     let items = q[start..<end].map { trackJSON(tracks[$0]) }
     return ["type": "queue", "revision": player.queueRevision, "total": q.count, "offset": start,
-            "current": player.index, "items": items]
+            "current": live ? NSNull() : player.index, "items": items]
 }
 
 let withWords = !args.contains("--no-words")
@@ -161,7 +169,10 @@ func lyricsJSON() -> JSON {
         // a line far over the 300-byte cap, with words that add up to it, and times out of range
         let words = (0..<600).map { ["t": Double($0) * 0.01, "text": "word "] as JSON }
         let long: JSON = ["t": 0.0, "text": String(repeating: "word ", count: 600), "words": words, "end": 1e300]
-        return ["type": "lyrics", "trackId": t.id, "synced": true, "lines": [long] + ls, "credit": String(repeating: "c", count: 5000)]
+        // and a line whose words don't add up to it (an extra word), but would once both were cut to 300 bytes
+        let a400 = String(repeating: "a", count: 400)
+        let bad: JSON = ["t": 0.5, "text": a400, "words": [["t": 0.5, "text": a400], ["t": 0.9, "text": "extra"]]]
+        return ["type": "lyrics", "trackId": t.id, "synced": true, "lines": [long, bad] + ls, "credit": String(repeating: "c", count: 5000)]
     }
     return ["type": "lyrics", "trackId": t.id, "synced": true, "lines": ls, "credit": "GoobBar test data"]
 }
@@ -301,12 +312,10 @@ final class Consumer {
             let off = clampedInt(m.num("offset"), 0, 1_000_000) ?? 0, lim = clampedInt(m.num("limit"), 0, 200) ?? 200
             reply(m, queueJSON(offset: off, limit: lim))
         case "playQueueItem":
-            guard let i = clampedInt(m.num("index"), -1, Int(Int32.max)), let itemId = m.str("itemId"), let rev = m.num("revision") else {
-                error(m, "invalid", "index, itemId and revision are needed"); return
+            guard let i = clampedInt(m.num("index"), -1, Int(Int32.max)), let itemId = m.str("itemId") else {
+                error(m, "invalid", "index and itemId are needed"); return
             }
-            // stale when the queue has changed so that `index` no longer holds `itemId` (the contract's rule; a newer
-            // revision alone, with the item still in place, isn't stale). `revision` is only checked to be a number.
-            _ = rev
+            // the id is the whole test: stale only when `index` no longer holds `itemId`
             guard player.queue.indices.contains(i), tracks[player.queue[i]].id == itemId else { error(m, "stale", "The queue has changed"); return }
             player.jump(i); reply(m, ["type": "ok"])
         case "playItems": playItems(m)
@@ -376,8 +385,9 @@ signal(SIGPIPE, SIG_IGN)
 
 UnixSocket.acceptLoop(listener) { fd in
     // checks before a single message is read
-    guard let who = Trust.peer(of: fd, among: consumersAllowed) else {
-        let updated = Trust.updatedWhileRunning(fd, among: consumersAllowed)
+    let allowed = consumersAllowed.keys.sorted()
+    guard let who = Trust.peer(of: fd, among: allowed) else {
+        let updated = Trust.updatedWhileRunning(fd, among: allowed).map { consumersAllowed[$0]! }
         let d = Trust.describePeer(fd)
         close(fd)
         DispatchQueue.main.async {
@@ -398,5 +408,22 @@ UnixSocket.acceptLoop(listener) { fd in
 }
 
 Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in player.tick() }
+
+if let i = args.firstIndex(of: "--flood-lyrics"), i + 1 < args.count, let n = Double(args[i + 1]), n > 0 {
+    // about 1 MB: 1000 lines of 300 bytes, each with ten words that add up to it
+    let text = String(repeating: "flooding ", count: 33) + "end"
+    let words: [JSON] = (0..<10).map { k in ["t": Double(k) * 0.1, "text": k < 9 ? String(text.utf8.dropFirst(k * 30).prefix(30))! : String(text.utf8.dropFirst(270))!] }
+    var lines: [JSON] = []
+    for k in 0..<1000 { lines.append(["t": Double(k) * 0.05, "text": text, "words": words.map { var w = $0; w["t"] = Double(k) * 0.05 + ($0.num("t") ?? 0); return w }]) }
+    var big: JSON = ["type": "lyrics", "trackId": "flood", "synced": true, "lines": lines]
+    while let d = try? JSONSerialization.data(withJSONObject: big), d.count >= LineConnection.maxLine { lines.removeLast(20); big["lines"] = lines }
+    let size = (try? JSONSerialization.data(withJSONObject: big).count) ?? 0
+    log("flooding lyrics: \(Int(n)) a second, \(size) bytes each")
+    var sent = 0
+    Timer.scheduledTimer(withTimeInterval: 1 / n, repeats: true) { _ in
+        for c in consumers where c.greeted && c.topics.contains("lyrics") { c.conn.send(big); sent += 1 }
+    }
+    Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in log("flood: \(sent) sent") }
+}
 log("serving \(tracks.count) songs as \(sourceId)\(player.playing ? ", playing" : ", paused")")
 RunLoop.main.run()

@@ -17,7 +17,15 @@
 //       runs      20,000 timed runs on a moving clock
 //       depth     groups nested 200 deep (400 JSON levels; past about 512 the JSON parser itself refuses the line)
 //       flood     `update` messages as fast as the socket takes them, for [seconds] (default 10)
-//       all       each of the above in turn
+//       zerogroup a group of width 0 holding items (its inset would be CGRect.null)
+//       bomb      forty 20000 × 20000 PNGs of about 48 KB each (a decompression bomb), four a second, each shown
+//       artwork   200 `getArtwork` topic requests a second to the test source, for [seconds]
+//       all       each of the above but bomb and artwork in turn
+//
+//   GoobProbe connflood [seconds] [per-second]
+//     Opens connections to GoobBar's socket as fast as it can (or per-second of them), each closed after 1 s, for
+//     [seconds] (default 10), and says how many were accepted and how many the host closed at once. Needs no
+//     signature (it plays an unsigned script).
 //     It needs to be admitted: build.sh signs a copy as dev.goob.bar.visualizer with the team's identity
 //     (build/GoobProbeFirstParty), a first-party id that nothing else uses yet.
 //
@@ -28,7 +36,7 @@
 //       noprotocols   hello without `protocols`         (expect invalid, closed)
 //       noconsumer    hello without `consumer`          (expect invalid, closed)
 //       wrongid       consumer.id another allowed app's (expect denied, closed)
-//       queue         a proper hello, then getQueue pages, playQueueItem (right, then stale), playItems
+//       queue         a proper hello, then getQueue pages, playQueueItem (right; stale for another id; stale past the end), playItems
 //
 // Output goes to stdout, one line per event, with the time in ms.
 import Foundation
@@ -62,17 +70,20 @@ func runTrust() {
     var topicCount = 0
     p.onTopic = { _, from, msg in
         topicCount += 1
-        guard topicCount <= 3 else { return }
+        guard topicCount <= 4 else { return }
         var detail = ""
         switch msg.str("type") {
         case "state":
             let t = msg.obj("track")
-            detail = "title \(t?.str("title")?.utf8.count ?? 0) bytes, duration \(t?.num("duration") ?? -1), position \(msg.num("position") ?? -1), rate \(msg.num("rate") ?? -1), outputLatency \(msg.num("outputLatency") ?? -1)"
+            detail = "title \(t?.str("title")?.utf8.count ?? 0) bytes, duration \(t?["duration"] is NSNull ? "null" : t?["duration"] == nil ? "missing" : String(t?.num("duration") ?? -1)), position \(msg.num("position") ?? -1), rate \(msg.num("rate") ?? -1), outputLatency \(msg.num("outputLatency") ?? -1)"
         case "lyrics":
             let lines = msg.objs("lines")
             let longest = lines.map { ($0.str("text") ?? "").utf8.count }.max() ?? 0
             let wordsOK = lines.allSatisfy { l in l["words"] == nil || l.objs("words").compactMap { $0.str("text") }.joined() == l.str("text") }
-            detail = "\(lines.count) lines, longest \(longest) bytes, words add up: \(wordsOK), credit \(msg.str("credit")?.utf8.count ?? 0) bytes"
+            let withWords = lines.prefix(2).map { $0["words"] == nil ? "no words" : "\($0.objs("words").count) words" }
+            detail = "\(lines.count) lines, longest \(longest) bytes, words add up: \(wordsOK), first two lines: \(withWords), credit \(msg.str("credit")?.utf8.count ?? 0) bytes"
+        case "queue":
+            detail = "current \(msg["current"] is NSNull ? "null" : msg["current"] == nil ? "missing" : "\(msg["current"]!)"), \(msg.objs("items").count) items"
         default: break
         }
         say("topic from \(from): \(msg.str("type") ?? "?") \(detail)")
@@ -90,6 +101,10 @@ final class Raw {
     private let lock = NSLock()
     private(set) var welcomed = false
     var replies: [String: JSON] = [:]
+    /// While set, replies are counted by kind (on the main queue) instead of printed.
+    var counting = false
+    var counts: [String: Int] = [:]
+    func report(_ what: String) { DispatchQueue.main.sync { say("\(what): \(counts.sorted { $0.key < $1.key }.map { "\($0.key) ×\($0.value)" }.joined(separator: ", "))"); counts = [:] } }
 
     init?() {
         let path = ProcessInfo.processInfo.environment["GOOBBAR_SOCKET"] ?? GoobBarPlugin.socketPath
@@ -118,6 +133,11 @@ final class Raw {
     func open(id: String, done: @escaping () -> Void) {
         conn.start(on: .main, { [self] m in
             if m.str("type") == "welcome" { welcomed = true; say("welcome, grants \((m.list("grants") as? [String]) ?? [])"); done() }
+            else if counting {
+                let k = m.str("type") == "topicReply" ? "topicReply/" + (m.obj("msg")?.str("type") ?? "?") + "/" + (m.obj("msg")?.str("code") ?? "")
+                    : (m.str("type") ?? "?") + "/" + (m.str("code") ?? "") + (m.str("message").map { " " + $0 } ?? "")
+                counts[k, default: 0] += 1
+            }
             else if m.str("type") == "error" { say("error: \(m.str("code") ?? "") \(m.str("message") ?? "")") }
             else if m.str("type") == "ping", let id = m["id"] { json(["type": "ok", "re": id]) }
         }, ended: { say("the host closed the connection"); exit(0) })
@@ -176,8 +196,75 @@ func hostileCase(_ c: String, _ r: Raw, seconds: Double) {
             n += 1
         }
         say("flood: sent \(n) messages in \(seconds) s")
+    case "zerogroup":
+        r.line(render(#"{"kind":"group","id":"z","width":0,"items":[{"kind":"text","id":"zt","text":"inside"},{"kind":"symbol","id":"zs","name":"star.fill"}]}"#))
+    case "bomb":
+        let png = bombPNG(side: 20000)
+        say("bomb: a \(png.count)-byte PNG of 20000 × 20000 pixels")
+        let b64 = png.base64EncodedString()
+        DispatchQueue.main.sync { r.counting = true }
+        for i in 0..<40 {
+            r.line("{\"type\":\"putImage\",\"id\":\(100 + i),\"imageId\":\"bomb\(i)\",\"mime\":\"image/png\",\"data\":\"\(b64)\"}")
+            r.line(render("{\"kind\":\"image\",\"id\":\"img\",\"imageId\":\"bomb\(i)\",\"size\":26}"))
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        Thread.sleep(forTimeInterval: 2)
+        r.report("bomb replies")
+    case "artwork":
+        DispatchQueue.main.sync { r.counting = true }
+        let end = Date().addingTimeInterval(seconds)
+        var n = 0
+        while Date() < end {
+            r.line("{\"type\":\"topicRequest\",\"id\":\(1000 + n),\"topic\":\"media\",\"to\":\"dev.goob.testsource\",\"msg\":{\"type\":\"getArtwork\",\"artworkId\":\"art-\(n % 3 + 1)\",\"maxSize\":600}}")
+            n += 1
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        Thread.sleep(forTimeInterval: 3)
+        r.report("artwork: \(n) requests sent; replies")
     default: say("unknown case \(c)")
     }
+}
+
+/// A PNG of side × side pixels, 1 bit, all zero: tiny compressed, side² / 8 bytes once decoded (more as RGBA).
+func bombPNG(side: Int) -> Data {
+    var crcTable = [UInt32](repeating: 0, count: 256)
+    for n in 0..<256 { var c = UInt32(n); for _ in 0..<8 { c = c & 1 != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1 }; crcTable[n] = c }
+    func crc(_ d: Data) -> UInt32 { var c: UInt32 = 0xFFFFFFFF; for b in d { c = crcTable[Int((c ^ UInt32(b)) & 0xFF)] ^ (c >> 8) }; return c ^ 0xFFFFFFFF }
+    func be(_ v: UInt32) -> Data { Data([UInt8(v >> 24), UInt8(v >> 16 & 0xFF), UInt8(v >> 8 & 0xFF), UInt8(v & 0xFF)]) }
+    func chunk(_ type: String, _ body: Data) -> Data { let td = Data(type.utf8) + body; return be(UInt32(body.count)) + td + be(crc(td)) }
+    let row = 1 + (side + 7) / 8
+    let raw = Data(count: row * side)                          // filter byte 0 and zero pixels, every row
+    // adler-32 of all zeros: a stays 1, b grows by 1 a byte
+    let adler = UInt32(UInt64(raw.count) % 65521) << 16 | 1
+    let deflated = ((try? (raw as NSData).compressed(using: .zlib)) as Data?) ?? Data()   // raw deflate
+    let z = Data([0x78, 0x9C]) + deflated + be(adler)
+    var ihdr = be(UInt32(side)) + be(UInt32(side)); ihdr.append(contentsOf: [1, 0, 0, 0, 0])
+    return Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + chunk("IHDR", ihdr) + chunk("IDAT", z) + chunk("IEND", Data())
+}
+
+/// Connections as fast as they go (or `rate` a second), each held 1 s and closed.
+func connFlood(seconds: Double, rate: Double?) {
+    let path = ProcessInfo.processInfo.environment["GOOBBAR_SOCKET"] ?? GoobBarPlugin.socketPath
+    let end = Date().addingTimeInterval(seconds)
+    var opened = 0, failed = 0, closedAtOnce = 0
+    var held: [(Int32, Date)] = []
+    while Date() < end {
+        if let fd = UnixSocket.connect(path) {
+            opened += 1
+            held.append((fd, Date()))
+        } else { failed += 1 }
+        // closed at once by the host: a read returns 0 straight away
+        let now = Date()
+        held.removeAll { fd, at in
+            var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            if poll(&p, 1, 0) > 0 { var c: UInt8 = 0; if read(fd, &c, 1) == 0 { closedAtOnce += 1; close(fd); return true } }
+            if now.timeIntervalSince(at) > 1 { close(fd); return true }
+            return false
+        }
+        if let rate { Thread.sleep(forTimeInterval: 1 / rate) }
+    }
+    for (fd, _) in held { close(fd) }
+    say("connflood: \(opened) connected, \(failed) refused (backlog full), \(closedAtOnce) closed by the host within 1 s, in \(seconds) s")
 }
 
 func runConsumer(_ c: String) {
@@ -209,11 +296,10 @@ func runConsumer(_ c: String) {
         req(["type": "hello", "protocols": [1, 2], "consumer": ["id": me, "name": "Probe"]]) { _ in
             req(["type": "getQueue", "offset": 0, "limit": 5]) { _ in
             req(["type": "getQueue", "offset": 248, "limit": 200]) { q in
-                let rev = q.num("revision") ?? 0
                 let item = q.objs("items").first?.str("id") ?? ""
-                req(["type": "playQueueItem", "index": 248, "itemId": item, "revision": rev]) { _ in
-                req(["type": "playQueueItem", "index": 248, "itemId": item == "t-1" ? "t-2" : "t-1", "revision": rev]) { _ in
-                req(["type": "playQueueItem", "index": 248, "itemId": item, "revision": rev - 1]) { _ in
+                req(["type": "playQueueItem", "index": 248, "itemId": item]) { _ in
+                req(["type": "playQueueItem", "index": 248, "itemId": item == "t-1" ? "t-2" : "t-1"]) { _ in
+                req(["type": "playQueueItem", "index": 9999, "itemId": item]) { _ in
                 req(["type": "subscribe", "topics": ["queue"]]) { _ in
                 req(["type": "playItems", "items": [["title": "Unknown Song", "artist": "Nobody"], ["title": "second sample"],
                                                     ["id": "t-3", "title": "renamed"], ["title": "Test Pattern"]],
@@ -229,6 +315,9 @@ func runConsumer(_ c: String) {
 
 if mode == "trust" {
     runTrust()
+} else if mode == "connflood" {
+    connFlood(seconds: args.count > 2 ? Double(args[2]) ?? 10 : 10, rate: args.count > 3 ? Double(args[3]) : nil)
+    exit(0)
 } else if mode == "consumer" {
     runConsumer(args.count > 2 ? args[2] : "queue")
 } else if mode == "hostile" {

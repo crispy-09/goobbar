@@ -1,7 +1,9 @@
 #!/bin/zsh
 # Builds GoobBar.app (the host, with the media plugin inside it) and the development tools GoobTestSource and
 # GoobProbe (Tools/).
-#   ./build.sh [out-dir]          → out-dir (default build/)/GoobBar.app, GoobTestSource, GoobProbe, GoobProbeFirstParty
+#   ./build.sh [out-dir]          → out-dir (default build/)/GoobBar.app, GoobTestSource, GoobProbe, GoobProbeFirstParty,
+#                                   GoobProbeConsumer
+#   RELEASE=1 ./build.sh          → GoobBar.app only
 # Signing: GOOBBAR_SIGN_ID names a code-signing identity (SHA-1 or name). Without one everything is signed ad hoc,
 # and ad hoc builds check nobody, so they connect to nothing (by design: see docs/plugin-protocol.md, "Trust").
 # All three programs get the App Group entitlement `<TeamID>.dev.goob` (the media sources' runtime folder); the
@@ -9,7 +11,7 @@
 # The same Team ID is pinned into the plugin SDK (out-dir/GoobBarPin.swift, compiled with every SDK plugin): a
 # plugin checks the host against it, whatever its own signature.
 # RELEASE=1 leaves the test source out of the host's list of known sources and the debug hooks out of the host,
-# and builds no tools.
+# and builds no tools (no test source, no probes).
 set -euo pipefail
 cd "${0:A:h}"
 OUT="${1:-build}"
@@ -51,9 +53,9 @@ cp Resources/Media-Info.plist "$PLUG/Contents/Info.plist"
 fail() { rm -rf "$NEW"; echo "build failed; $APP was left unchanged" >&2; exit 1 }
 swiftc $FLAGS $HOSTFLAGS $SHARED Host/*.swift -o "$NEW/Contents/MacOS/GoobBar" || fail
 swiftc $FLAGS $SHARED SDK/Swift/GoobBarPlugin.swift "$PIN" Plugins/Media/*.swift -o "$PLUG/Contents/MacOS/GoobBarMedia" || fail
-swiftc $FLAGS $SHARED Tools/TestSource/*.swift -o "$OUT/GoobTestSource.new" || fail
 TOOLS=0
 if [[ "${RELEASE:-0}" != 1 ]]; then
+  swiftc $FLAGS $SHARED Tools/TestSource/*.swift -o "$OUT/GoobTestSource.new" || fail
   swiftc $FLAGS $SHARED SDK/Swift/GoobBarPlugin.swift "$PIN" Tools/Probe/*.swift -o "$OUT/GoobProbe.new" || fail
   TOOLS=1
 fi
@@ -72,8 +74,8 @@ fi
 
 codesign --force --options runtime --identifier dev.goob.bar.media -s "$SIGN" $ENT "$PLUG" >/dev/null
 codesign --force --options runtime --identifier dev.goob.bar -s "$SIGN" $ENT "$NEW" >/dev/null
-codesign --force --options runtime --identifier dev.goob.testsource -s "$SIGN" $ENT "$OUT/GoobTestSource.new" >/dev/null
 if [[ $TOOLS == 1 ]]; then
+  codesign --force --options runtime --identifier dev.goob.testsource -s "$SIGN" $ENT "$OUT/GoobTestSource.new" >/dev/null
   # the probe twice: ad hoc as a third-party plugin, and with the team's identity under a first-party id nothing
   # else uses yet (so the host admits it with every grant, for the hostile tests)
   cp "$OUT/GoobProbe.new" "$OUT/GoobProbeFirstParty"
@@ -83,7 +85,7 @@ if [[ $TOOLS == 1 ]]; then
   # and as a media source consumer (the host's identifier, with the App Group), for the test source's checks
   codesign --force --options runtime --identifier dev.goob.bar -s "$SIGN" $ENT "$OUT/GoobProbeConsumer" >/dev/null
   mv -f "$OUT/GoobProbe.new" "$OUT/GoobProbe"
+  mv -f "$OUT/GoobTestSource.new" "$OUT/GoobTestSource"
 fi
 rm -rf "$APP"; mv "$NEW" "$APP"
-mv -f "$OUT/GoobTestSource.new" "$OUT/GoobTestSource"
-echo "built: $APP and $OUT/GoobTestSource$([[ $TOOLS == 1 ]] && echo ", $OUT/GoobProbe, $OUT/GoobProbeFirstParty, $OUT/GoobProbeConsumer")"
+echo "built: $APP$([[ $TOOLS == 1 ]] && echo ", $OUT/GoobTestSource, $OUT/GoobProbe, $OUT/GoobProbeFirstParty, $OUT/GoobProbeConsumer")"

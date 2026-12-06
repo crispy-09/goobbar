@@ -267,7 +267,7 @@ func extras(_ s: Source, speed: Bool) -> JSON? {
         items.append(button("upnext", symbol: "text.line.first.and.arrowtriangle.forward", enabled: s.nextInQueue != nil))
     }
     if on("chooser"), connectedSources.count > 1 { items.append(button("sources", symbol: "music.note.list")) }
-    return items.isEmpty ? nil : ["kind": "group", "id": "extras", "style": "pill", "items": items, "gap": 12]
+    return items.isEmpty ? nil : ["kind": "group", "id": "extras", "items": items, "gap": 12]
 }
 
 /// How long the cover stays bright (and stays as the background) after pausing; nil: always.
@@ -338,7 +338,7 @@ func describe() -> [JSON] {
         return items
 
     case .queue:
-        items.append(["kind": "group", "id": "back", "style": "pill", "items": [button("close", symbol: "chevron.left")], "gap": 10])
+        items.append(["kind": "group", "id": "back", "items": [button("close", symbol: "chevron.left")], "gap": 10])
         let upcoming = upcomingItems(s)
         if upcoming.isEmpty {
             items.append(["kind": "text", "id": "empty", "text": "Nothing after this song", "align": "left", "width": "flex", "alpha": 0.6, "gap": 12])
@@ -352,13 +352,13 @@ func describe() -> [JSON] {
         return items
 
     case .sources:
-        items.append(["kind": "group", "id": "back", "style": "pill", "items": [button("close", symbol: "chevron.left")], "gap": 10])
+        items.append(["kind": "group", "id": "back", "items": [button("close", symbol: "chevron.left")], "gap": 10])
         // "Automatic" first: the newest that plays (music players first, with that setting); then each source
-        items.append(["kind": "button", "id": "srcauto", "title": "Automatic", "subtitle": "Whatever plays", "style": "pill", "width": 130,
+        items.append(["kind": "button", "id": "srcauto", "title": "Automatic", "subtitle": "Whatever plays", "width": 130,
                       "selected": pinnedId == nil, "gap": 10])
         for (k, o) in connectedSources.enumerated() {
             let what = o.track == nil ? "Nothing loaded" : o.playing ? "Playing" : "Paused"
-            items.append(["kind": "button", "id": "src\(k)", "title": o.name, "subtitle": what, "style": "pill", "width": 150,
+            items.append(["kind": "button", "id": "src\(k)", "title": o.name, "subtitle": what, "width": 150,
                           "selected": o.id == pinnedId, "gap": 8])
         }
         return items

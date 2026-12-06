@@ -129,10 +129,10 @@ final class AskBarView: NSView {
         layer?.backgroundColor = NSColor(white: 0.16, alpha: 1).cgColor
         layer?.cornerRadius = 7
         label.lineBreakMode = .byTruncatingTail
-        reply.bezelStyle = .rounded
-        no.isBordered = false; no.image = bakedSymbol("xmark", 13); no.imagePosition = .imageOnly
+        bareButton(reply, title: "Reply")
+        bareButton(no, symbol: "xmark")
         no.target = Ask.shared; no.action = #selector(Ask.dismiss)
-        send.isBordered = false; send.imagePosition = .imageOnly
+        bareButton(send, symbol: "paperplane.fill", size: 15)
         send.target = Ask.shared; send.action = #selector(Ask.send)
         field.wantsLayer = true
         field.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.1).cgColor
@@ -155,7 +155,7 @@ final class AskBarView: NSView {
         label.font = .systemFont(ofSize: 12, weight: .medium); label.textColor = NSColor.white.withAlphaComponent(0.7)
         label.stringValue = title
         line.accent = accent
-        send.image = bakedSymbol("paperplane.fill", 15, accent)
+        bareButton(send, symbol: "paperplane.fill", size: 15, color: accent)
         place()
     }
     override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); place() }
@@ -171,7 +171,7 @@ final class AskBarView: NSView {
             field.frame = NSRect(x: 32 + lw + 8, y: 2, width: max(0, w - 34 - 44 - 4 - (32 + lw + 8)), height: 26)
             line.frame = field.bounds.insetBy(dx: 8, dy: 0)
         } else {
-            reply.frame = NSRect(x: w - 34 - 86, y: 1, width: 80, height: 28)
+            reply.frame = NSRect(x: w - 34 - 86, y: 0, width: 80, height: 30)
             label.frame = NSRect(x: 32, y: 6, width: max(0, w - 32 - 128), height: 18)
         }
     }

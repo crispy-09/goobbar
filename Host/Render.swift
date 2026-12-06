@@ -12,6 +12,25 @@ func fmtTime(_ t: Double) -> String {
     return String(format: "%d:%02d", s / 60, s % 60)
 }
 
+/// A button of the host's own (✕, Reply, send) as the bar draws every button: its symbol or title alone, with
+/// nothing behind it, dimmed while pressed.
+func bareButton(_ b: NSButton, symbol: String? = nil, size: CGFloat = 13, color: NSColor = .white, title: String? = nil) {
+    b.isBordered = false
+    b.wantsLayer = true
+    (b.cell as? NSButtonCell)?.highlightsBy = .contentsCellMask      // pressed: the alternate (dim) picture or title
+    if let symbol {
+        b.image = bakedSymbol(symbol, size, color)
+        b.alternateImage = bakedSymbol(symbol, size, color.withAlphaComponent(0.4))
+        b.imagePosition = .imageOnly
+    }
+    if let title {
+        let font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        b.attributedTitle = NSAttributedString(string: title, attributes: [.font: font, .foregroundColor: color])
+        b.attributedAlternateTitle = NSAttributedString(string: title, attributes: [.font: font, .foregroundColor: color.withAlphaComponent(0.4)])
+        b.imagePosition = .noImage
+    }
+}
+
 func bakedSymbol(_ name: String, _ size: CGFloat, _ color: NSColor = .white, weight: NSFont.Weight = .semibold) -> NSImage? {
     let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(pointSize: size, weight: weight).applying(.init(paletteColors: [color])))
@@ -574,16 +593,23 @@ final class ButtonItem: ItemView {
         title.alignment = .center
         subtitle.alignment = .center
         for t in [title, subtitle] { t.lineBreakMode = .byTruncatingTail; t.cell?.truncatesLastVisibleLine = true }
-        addSubview(image); addSubview(title); addSubview(subtitle)
-        layer?.cornerRadius = 7
+        for v in content { v.wantsLayer = true; addSubview(v) }
     }
     required init?(coder: NSCoder) { fatalError() }
     override var touchable: Bool { true }
+/// A button is its symbol or its text alone, in one colour, with nothing behind it (no plate, whatever `style`
+/// says): it dims while pressed, and `selected` draws it in the theme's accent. The touch target is the item's
+/// whole frame, as before.
     override func apply(_ spec: JSON, old: JSON) {
         super.apply(spec, old: old)
-        let color = NSColor.white.withAlphaComponent(enabled ? 1 : 0.35)
-        // a symbol may take one colour of its own (the accent for "on", as the suite does); text stays white
-        let symbolColor = (NSColor(hex: spec.str("color")) ?? .white).withAlphaComponent(enabled ? 1 : 0.35)
+        let selected = spec.bool("selected") == true
+        let base: NSColor = selected ? Self.accent : .white
+        let color = base.withAlphaComponent(enabled ? 1 : 0.35)
+        // a symbol may take one colour of its own (the accent for "on", as the suite does)
+        let symbolColor = (NSColor(hex: spec.str("color")) ?? base).withAlphaComponent(enabled ? 1 : 0.35)
+    /// The colour of a selected button's text (and of a symbol without a colour of its own): the theme's accent.
+    static var accent: NSColor { NSColor(hex: ThemeWatcher.shared.current.accent) ?? .white }
+    private var content: [NSView] { [image, title, subtitle] }
         let centred = NSMutableParagraphStyle(); centred.alignment = .center; centred.lineBreakMode = .byTruncatingTail
         if let s = spec.str("symbol") {
             image.image = bakedSymbol(s, CGFloat(spec.num("size", in: 6...Limits.symbolSize) ?? 15), symbolColor)
@@ -601,13 +627,7 @@ final class ButtonItem: ItemView {
                 .font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: color, .paragraphStyle: centred])
             title.isHidden = false; subtitle.isHidden = true; image.isHidden = true
         }
-        layer?.backgroundColor = rest
         place()
-    }
-    /// The resting background: a pill is frosted, a selected one brighter.
-    var rest: CGColor {
-        if spec.bool("selected") == true { return NSColor.white.withAlphaComponent(0.3).cgColor }
-        return spec.str("style") == "pill" ? NSColor.white.withAlphaComponent(0.14).cgColor : NSColor.clear.cgColor
     }
     override func fitWidth() -> CGFloat {
         if spec.str("symbol") != nil { return 44 }
@@ -628,11 +648,16 @@ final class ButtonItem: ItemView {
     }
     override func touchDown() {
         guard enabled else { return }
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.3).cgColor
+        pressed = true
+        for v in content { v.layer?.removeAnimation(forKey: "unpress"); v.alphaValue = 0.4 }
     }
     override func touchUp(inside: Bool) {
-        let r = rest
-        NSAnimationContext.runAnimationGroup { _ in layer?.backgroundColor = r }
+        guard pressed else { return }
+        pressed = false
+        NSAnimationContext.runAnimationGroup { c in
+            c.duration = Motion.duration; c.timingFunction = Motion.timing
+            for v in content { v.animator().alphaValue = 1 }
+        }
     }
     override func tapped() {
         guard enabled else { return }
@@ -642,6 +667,8 @@ final class ButtonItem: ItemView {
 
 final class TimeItem: ItemView {
     let label = NSTextField(labelWithString: "0:00")
+    /// Pressed: the glyph or text dims at once, and comes back over a moment.
+    private(set) var pressed = false
     private var shown = ""
     override init(id: String, kind: String) {
         super.init(id: id, kind: kind)
@@ -796,17 +823,12 @@ final class GroupItem: ItemView {
     var children: ItemList!
     override init(id: String, kind: String) {
         super.init(id: id, kind: kind)
-        layer?.cornerRadius = 8
         layer?.masksToBounds = true             // what it holds stays inside it
         clipsToBounds = true
     }
     required init?(coder: NSCoder) { fatalError() }
     override func apply(_ spec: JSON, old: JSON) {
         super.apply(spec, old: old)
-        let pill = spec.str("style") == "pill"
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(pill ? 0.14 : 0).cgColor
-        layer?.borderWidth = pill ? 0.5 : 0
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         children.set(spec.objs("items"))
     }
     override var hasRunningClock: Bool { children.views.contains { $0.hasRunningClock } }
@@ -817,6 +839,7 @@ final class GroupItem: ItemView {
         let r = bounds.width > 4 ? bounds.insetBy(dx: 2, dy: 0) : NSRect(x: bounds.minX, y: bounds.minY, width: 0, height: bounds.height)
         children.layoutRow(in: r, gapDefault: 0)
     }
+    /// Nothing is drawn behind a group: `style: "pill"` is drawn as `none` (docs/plugin-protocol.md, "Buttons").
 }
 
 // MARK: - A row of items, matched by id

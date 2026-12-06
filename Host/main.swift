@@ -273,11 +273,7 @@ final class TakeoverGuard: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        layer?.cornerRadius = 7
-        close.isBordered = false
-        close.image = bakedSymbol("xmark", 13)
-        close.imagePosition = .imageOnly
+        bareButton(close, symbol: "xmark")
         close.target = Takeover.shared
         close.action = #selector(Takeover.closeByUser)
         label.font = .systemFont(ofSize: 12, weight: .medium)

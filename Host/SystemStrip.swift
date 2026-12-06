@@ -23,7 +23,6 @@ final class StripButton: NSView {
         self.id = id
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 7
         allowedTouchTypes = [.direct]
         image.imageScaling = .scaleNone
         addSubview(image)
@@ -32,6 +31,7 @@ final class StripButton: NSView {
     required init?(coder: NSCoder) { fatalError() }
     func set(_ name: String, size: CGFloat = 14, weight: NSFont.Weight = .semibold) {
         guard name != symbol else { return }
+        image.wantsLayer = true
         symbol = name
         image.image = bakedSymbol(name, size, .white, weight: weight) ?? bakedSymbol("questionmark", size)
     }
@@ -39,11 +39,14 @@ final class StripButton: NSView {
     override func hitTest(_ p: NSPoint) -> NSView? { super.hitTest(p) == nil ? nil : self }
 
     private func lit(_ on: Bool) {
-        if on { layer?.backgroundColor = NSColor.white.withAlphaComponent(0.2).cgColor }
-        else { NSAnimationContext.runAnimationGroup { _ in layer?.backgroundColor = NSColor.clear.cgColor } }
+        pressed = on
+        if on { image.alphaValue = 0.4 }
+        else { NSAnimationContext.runAnimationGroup { c in c.duration = Motion.duration; c.timingFunction = Motion.timing; image.animator().alphaValue = 1 } }
     }
     override func touchesBegan(with event: NSEvent) {
         guard let t = event.touches(matching: .began, in: self).first else { return }
+    /// Pressed: the symbol dims at once (nothing is drawn behind it), and comes back over a moment.
+    private(set) var pressed = false
         startX = t.location(in: self).x; lastX = startX; sliding = false
         lit(true)
     }

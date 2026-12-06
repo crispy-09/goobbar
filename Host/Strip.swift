@@ -2,12 +2,14 @@
 // strip, Sources/TouchQueue.swift): a swipe scrolls it and a fling coasts; a tap on a cell sends `tap`; with `edit`,
 // a hold picks a cell up, the others make room as it is dragged (the strip scrolls by itself near the edges), and
 // letting go sends `move`, or `remove` when it was let go over the bin that appears at the right end; a swipe right
-// at the start reveals a Clear pill, and a tap on it sends `clear`. Everything that follows the finger is layers
+// at the start reveals Clear, and a tap on it sends `clear`. Cells, Clear and the bin are text and symbols with
+// nothing behind them (the bar's buttons have no plates); a held cell dims, and dims further over the bin, whose
+// symbol turns red. Everything that follows the finger is layers
 // moved with actions off, never frames, as the Touch Bar needs (docs/seam.md).
 import AppKit
 
 enum Tokens {
-    /// GoobKit's dark `--palette-red` (ui/src/tokens.css), for destructive fills: the bin under a held cell, Clear.
+    /// GoobKit's dark `--palette-red` (ui/src/tokens.css), for what destroys: the bin under a held cell, Clear.
     static let danger = NSColor(srgbRed: 0xea / 255, green: 0x0d / 255, blue: 0, alpha: 1)
 }
 
@@ -72,8 +74,6 @@ final class StripItem: ItemView {
 
     private func render(_ c: Cell, width w: CGFloat) -> CGImage? {
         let img = NSImage(size: NSSize(width: w, height: pillH), flipped: false) { r in
-            NSColor.white.withAlphaComponent(0.14).setFill()
-            NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7).fill()
             let para = NSMutableParagraphStyle(); para.lineBreakMode = .byTruncatingTail; para.alignment = .center
             let t = NSAttributedString(string: c.title, attributes: [.font: self.font, .foregroundColor: NSColor.white, .paragraphStyle: para])
             let a = NSAttributedString(string: c.sub, attributes: [.font: self.subFont, .foregroundColor: NSColor.white.withAlphaComponent(0.6), .paragraphStyle: para])
@@ -88,17 +88,15 @@ final class StripItem: ItemView {
         var rect = NSRect(x: 0, y: 0, width: w * scale, height: pillH * scale)
         return img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
     }
-    private func renderLabel(_ text: String?, symbol: String?, width: CGFloat, fill: NSColor) -> CGImage? {
+    private func renderLabel(_ text: String?, symbol: String?, width: CGFloat, color: NSColor) -> CGImage? {
         let img = NSImage(size: NSSize(width: width, height: pillH), flipped: false) { r in
-            fill.setFill()
-            NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7).fill()
             if let text {
                 let para = NSMutableParagraphStyle(); para.alignment = .center
-                let t = NSAttributedString(string: text, attributes: [.font: self.font, .foregroundColor: NSColor.white, .paragraphStyle: para])
+                let t = NSAttributedString(string: text, attributes: [.font: self.font, .foregroundColor: color, .paragraphStyle: para])
                 let h = ceil(self.font.ascender - self.font.descender)
                 t.draw(with: NSRect(x: 0, y: (r.height - h) / 2, width: r.width, height: h), options: .usesLineFragmentOrigin)
             }
-            if let symbol, let s = bakedSymbol(symbol, 14) {
+            if let symbol, let s = bakedSymbol(symbol, 14, color) {
                 s.draw(in: NSRect(x: (r.width - s.size.width) / 2, y: (r.height - s.size.height) / 2, width: s.size.width, height: s.size.height))
             }
             return true
@@ -148,7 +146,7 @@ final class StripItem: ItemView {
         }
         lifted = nil
         for l in [clearLayer, binLayer] { l.contentsScale = scale }
-        clearLayer.contents = renderLabel(spec.str("clearTitle") ?? "Clear", symbol: nil, width: clearW, fill: Tokens.danger.withAlphaComponent(0.75))
+        clearLayer.contents = renderLabel(spec.str("clearTitle") ?? "Clear", symbol: nil, width: clearW, color: Tokens.danger)
         clearLayer.bounds = CGRect(x: 0, y: 0, width: clearW, height: pillH)
         binLayer.bounds = CGRect(x: 0, y: 0, width: binW, height: pillH)
         styleBin()
@@ -196,7 +194,7 @@ final class StripItem: ItemView {
     }
     private func styleBin() {
         CATransaction.begin(); CATransaction.setAnimationDuration(0.12)
-        binLayer.contents = renderLabel(nil, symbol: "trash", width: binW, fill: overBin ? Tokens.danger : NSColor.white.withAlphaComponent(0.14))
+        binLayer.contents = renderLabel(nil, symbol: "trash", width: binW, color: overBin ? Tokens.danger : .white)
         binLayer.opacity = lifted != nil ? 1 : 0
         binBack.opacity = binLayer.opacity
         CATransaction.commit()
@@ -204,8 +202,7 @@ final class StripItem: ItemView {
     private func styleLifted() {
         guard let l = lifted else { styleBin(); return }
         CATransaction.begin(); CATransaction.setAnimationDuration(0.12)
-        pills[l].backgroundColor = (overBin ? Tokens.danger.withAlphaComponent(0.55) : NSColor.white.withAlphaComponent(0.2)).cgColor
-        pills[l].opacity = overBin ? 0.85 : 1
+        pills[l].opacity = overBin ? 0.35 : 0.6
         CATransaction.commit()
         styleBin()
     }

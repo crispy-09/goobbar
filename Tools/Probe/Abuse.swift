@@ -51,6 +51,10 @@ func runAbuse(_ c: String) {
             case "takeover": takeoverAbuse(a)
             case "ask": askAbuse(a)
             case "toast": toastAbuse(a)
+            case "bgclear":
+                // takes back the bar's background, which another plugin (the media plugin's cover) set
+                let r = a.ask(["type": "background", "imageId": NSNull()])
+                say("BGCLEAR \(r.str("type") ?? "?") \(r.str("code") ?? "")")
             default: say("unknown case \(c)"); exit(2)
             }
             finish()

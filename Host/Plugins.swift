@@ -121,7 +121,11 @@ final class PluginSession {
             // the cover as the bar's background (General → Background → Album Art): GoobBar's own plugins only,
             // from an image it uploaded; null gives the wallpaper back
             guard isFirstParty(pluginId) else { error(m, "denied", "The background is for GoobBar's own plugins"); return }
-            if m["imageId"] is NSNull || m["imageId"] == nil { host?.backgroundFrom(self, nil) }
+            if m["imageId"] is NSNull || m["imageId"] == nil {
+                // only the plugin whose cover it is takes it back (another of GoobBar's plugins can't clear it)
+                guard host?.backgroundOwner == nil || host?.backgroundOwner === self else { error(m, "denied", "The background is another plugin's"); return }
+                host?.backgroundFrom(self, nil)
+            }
             else if let i = m.str("imageId"), let img = image(i) { host?.backgroundFrom(self, (capped(i, 200), img)) }
             else { error(m, "notFound", "No such image"); return }
             reply(m, ["type": "ok"])
@@ -679,7 +683,7 @@ final class PluginHost {
     }
 
     /// Who set the background and with what; the session's end gives the wallpaper back.
-    private weak var backgroundOwner: PluginSession?
+    private(set) weak var backgroundOwner: PluginSession?
     var backgroundChanged: ((String, NSImage)?) -> Void = { _ in }
     func backgroundFrom(_ s: PluginSession, _ v: (String, NSImage)?) {
         backgroundOwner = v == nil ? nil : s

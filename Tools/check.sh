@@ -493,6 +493,18 @@ expect "[[ \$q == 'strikes=3 quiet='(11[0-9]|120) ]]" "left untouched, it went a
 kill $QP 2>/dev/null
 hook askforget > /dev/null; hook grant dev.goob.probe ask off > /dev/null
 
+print "== 22: the bar's background is taken back only by the plugin that offered it"
+settingsup
+hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'background',value:'artwork'})" > /dev/null
+for i in {1..40}; do hook dump | grep -q 'background=art|dev.goob.bar.media' && break; sleep 0.25; done
+if hook dump | grep -q 'background=art|dev.goob.bar.media'; then
+  "$B/GoobProbeFirstParty" abuse bgclear > "$H/bg.log" 2>&1; sleep 0.5
+  expect "grep -q 'BGCLEAR error denied' '$H/bg.log' && hook dump | grep -q 'background=art|dev.goob.bar.media'" "another first-party plugin's background: null is refused and the cover stays"
+else
+  fail "the media plugin's cover didn't become the background (Album Art)"
+fi
+hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'background',value:'wallpaper'})" > /dev/null
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

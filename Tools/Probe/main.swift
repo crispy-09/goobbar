@@ -110,8 +110,10 @@ func runTrust() {
 
 // MARK: - banner: takeover and ask, as a notification plugin would use them
 
-/// `GoobProbe banner [normal|high] [seconds] [ask]`: no region of its own; takes the bar over with a banner,
-/// releases it after half the time (or is told it ended), and with `ask` asks for a reply first.
+/// `GoobProbe banner [normal|high] [seconds] [ask] [hold]`: no region of its own; takes the bar over with a
+/// banner, releases it after half the time (with `hold`: never by itself), and with `ask` asks for a reply first.
+/// A tap on the banner's text gives the bar back and shows a toast (what GoobLink's plugin does when a notification
+/// is opened on the phone); its Clear button only gives the bar back.
 func runBanner() {
     let p = GoobBarPlugin(id: Trust.own?.identifier ?? "dev.goob.probe", name: "Probe Banner", version: "1")
     p.region = nil
@@ -119,16 +121,22 @@ func runBanner() {
     p.onWelcome = { g in
         say("welcome, grants \(g.sorted())")
         p.render([["kind": "symbol", "id": "s", "name": "bell.fill", "size": 14],
-                  ["kind": "text", "id": "t", "text": "Probe banner (\(pri))", "size": 15, "gap": 6]])
+                  ["kind": "text", "id": "t", "text": "Probe banner (\(pri))", "size": 15, "gap": 6, "width": "flex", "gestures": ["tap"]],
+                  ["kind": "button", "id": "clear", "title": "Clear", "style": "pill"]])
         p.takeover(seconds: secs, priority: pri) { ok in
             say("takeover \(pri): \(ok)")
             guard ok else { return }
             if args.contains("ask") {
                 p.ask(prompt: "Reply to the probe", placeholder: "Message") { t in say("answer: \(t.map { "\($0.utf8.count) bytes" } ?? "none")") }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + secs / 2) { say("releasing"); p.release() }
+            if !args.contains("hold") { DispatchQueue.main.asyncAfter(deadline: .now() + secs / 2) { say("releasing"); p.release() } }
         }
     }
+    p.onGesture = { item, kind, _ in
+        guard item == "t", kind == "tap" else { return }
+        say("tapped"); p.release(); p.toast("Opened", symbol: "checkmark", seconds: 2)
+    }
+    p.onPress = { item in if item == "clear" { say("cleared"); p.release() } }
     p.onTakeoverEnded = { r in say("takeover ended: \(r)") }
     p.onSize = { w, shown in say("size \(w) shown \(shown)") }
     p.onRefused = { c, m in say("refused: \(c): \(m)") }

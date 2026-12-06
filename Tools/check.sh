@@ -194,6 +194,44 @@ expect "[[ '$seen' == *'[a second line][♪][back after an empty line]'* ]]" "an
 expect "[[ '$seen' == *'[back after an empty line][♪][back after a note line]'* ]]" "a line that is only ♪: ♪"
 expect "[[ '$seen' != *'[]'* ]]" "the line is never blank while lyrics play"
 
+print "== 13: the media region still takes touches after every way a takeover ends, and after a toast"
+# `finger` finds its target the way a real touch does (the bar's hit test); `look` only says what it found
+media() { [[ "$(hook finger 500 look)" == "dev.goob.bar.media "* && "$(hook finger 20 look)" == "dev.goob.bar.media "* ]] }
+banner() { hook takeoverforget > /dev/null; "$B/GoobProbe" banner normal "$1" hold > "$H/bn.log" 2>&1 & BP=$!; waitfor "$H/bn.log" "takeover normal: true"; sleep 0.3 }
+ended() { waitfor "$H/bn.log" "takeover ended: $1" || [[ -z "$1" ]]; sleep 0.4; kill $BP 2>/dev/null; wait $BP 2>/dev/null; sleep 0.3 }
+hook grant dev.goob.probe toast on > /dev/null
+expect "media" "before any takeover a touch reaches the media plugin"
+hook toast "a toast" > /dev/null; sleep 0.4
+expect "media" "during a toast"
+sleep 3.5
+expect "media" "after a toast"
+banner 20
+expect "[[ \"\$(hook finger 500 look)\" == 'dev.goob.probe t' ]]" "during a takeover a touch reaches the banner"
+hook finger 500 > /dev/null; ended released; sleep 0.5        # the banner tapped: it gives the bar back and toasts
+expect "media" "after a banner was tapped (released, then its toast)"
+sleep 3
+expect "media" "and after that toast is over"
+banner 20; hook finger 960 > /dev/null; ended released
+expect "media" "after the banner's Clear"
+banner 20; hook takeoverclose > /dev/null; ended user
+expect "media" "after ✕ (closed by the user)"
+banner 2; ended timeout
+expect "media" "after the time ran out"
+banner 20
+"$B/GoobProbeFirstParty" banner high 4 hold > "$H/bh.log" 2>&1 & FP=$!
+waitfor "$H/bh.log" "takeover high: true"; waitfor "$H/bn.log" "takeover ended: preempted"; sleep 0.3
+d=$(hook dump)
+expect "print -r -- \"\$d\" | grep -q '^dev.goob.probe .*hidden=true' && print -r -- \"\$d\" | grep -q 'takeover=dev.goob.bar.visualizer'" "a banner that lost the bar to a higher priority is hidden"
+waitfor "$H/bh.log" "takeover ended: timeout"; sleep 0.4
+expect "media" "after a preempted banner and the one that took its place"
+kill $FP 2>/dev/null; ended ""
+banner 20; hook grant dev.goob.probe takeover off > /dev/null; ended revoked
+hook grant dev.goob.probe takeover on > /dev/null
+expect "media" "after the takeover grant was revoked"
+banner 20; kill $BP; sleep 0.8
+expect "media" "after the plugin holding the bar went away"
+expect "hook dump | grep -q 'takeover=none .*guard=false'" "and nothing of a takeover is left on the bar"
+
 alive || fail "the host is still running at the end"
 print
 (( FAILS == 0 )) && print "ALL CHECKS PASSED" || print "$FAILS CHECK(S) FAILED"

@@ -1008,4 +1008,7 @@ final class Takeover {
         PluginHost.shared.bar?.layoutRegions()
     }
     @objc func closeByUser() { end("user") }
+    #if GOOB_DEBUG_HOOKS
+    func debugForget() { cooldownUntil = [:] }
+    #endif
 }

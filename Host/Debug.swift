@@ -23,6 +23,11 @@
 //   askopen | askdismiss         Reply or ✕ on a question shown on the bar
 //   answer [text]                answers the open `ask` panel with text (none: cancels it)
 //   takeoverclose                ✕ on the bar during a takeover (as the user would)
+//   finger <x> [look]            a finger tap at x points from the bar's left edge, found the way a real touch is
+//                                (the bar's hit test, then up to the item that takes touches): taps that item and
+//                                answers "<plugin> <item>", or "nothing (<what was hit>)" when no item gets it;
+//                                with `look` it only answers
+//   takeoverforget               forgets the pauses plugins must take between takeovers (for the checks)
 //   settingsjs <script>          runs a line of script in the settings page, its result to debug.out
 //   touch <plugin> <item> <x1> <x2> <holdMs> <moveMs>
 //                                a finger on a strip: down at x1, still for holdMs, then to x2 over moveMs, and up
@@ -97,6 +102,20 @@ enum DebugHooks {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + hold + move + 0.02) { v.ended(cancelled: false) }
             write("ok")
+        case "finger":
+            guard w.count >= 2, let x = Double(w[1]), let bar else { write("finger <x>"); return }
+            let p = bar.content.convert(NSPoint(x: x, y: Double(barSize.height) / 2), to: bar.superview)
+            let hit = bar.hitTest(p)
+            var v = hit
+            while let c = v, !(c is ItemView) { v = c.superview }
+            guard let item = v as? ItemView, item.allowedTouchTypes.contains(.direct) else {
+                write("nothing (\(hit.map { String(describing: type(of: $0)) } ?? "no view"))"); return
+            }
+            var r: NSView? = item
+            while let c = r, !(c is RegionView) { r = c.superview }
+            let owner = PluginHost.shared.sessions.first { $0.view === r }?.pluginId ?? "?"
+            if !(w.count > 2 && w[2] == "look") { if item is ButtonItem { item.tapped() } else { item.send("tap") } }
+            write("\(owner) \(item.id)")
         case "settings": SettingsWindow.shared.show(); write("ok")
         case "addplugin":
             // what "Add Plugin…" and a drop do with the chosen bundle (the file chooser itself needs a pointer)
@@ -121,6 +140,7 @@ enum DebugHooks {
         case "askopen": AskPanel.shared.debugOpen(); write("ok")
         case "askdismiss": AskPanel.shared.dismiss(); write("ok")
         case "takeoverclose": Takeover.shared.closeByUser(); write("ok")
+        case "takeoverforget": Takeover.shared.debugForget(); write("ok")
         case "answer": AskPanel.shared.debugAnswer(w.count > 1 ? w.dropFirst().joined(separator: " ") : nil); write("ok")
         case "settingsjs":
             // runs a line of script in the settings page (to click its controls without a pointer)

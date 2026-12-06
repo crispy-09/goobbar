@@ -46,7 +46,12 @@ func blurredStrip(_ source: CIImage) -> NSImage? {
 final class BarView: NSView {
     let bg = NSImageView()
     let content = NSView()                  // regions live here, shifted to centre on the glass
-    let toastView = NSView()
+    /// A toast is only looked at: a touch on it (or where it was: it stays in place, faded out, after it is over)
+    /// goes to the region beneath. Without this the faded toast kept every touch on the region it had covered.
+    final class ToastView: NSView {
+        override func hitTest(_ p: NSPoint) -> NSView? { nil }
+    }
+    let toastView = ToastView()
     let toastLabel = NSTextField(labelWithString: "")
     private var toastTimer: Timer?
     private var regions: [RegionView] = []
@@ -70,6 +75,7 @@ final class BarView: NSView {
         toastView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor     // a frosted capsule, like a pill group
         toastView.layer?.cornerRadius = 7
         toastView.alphaValue = 0
+        toastView.isHidden = true
         toastLabel.lineBreakMode = .byTruncatingTail
         toastLabel.alignment = .center
         toastView.addSubview(toastLabel)
@@ -120,7 +126,8 @@ final class BarView: NSView {
             takeoverGuard.frame = NSRect(x: Self.edge, y: 0, width: gw, height: barSize.height)
             content.addSubview(takeoverGuard, positioned: .above, relativeTo: nil)
             let f = NSRect(x: Self.edge + gw + Self.between, y: 0, width: avail - gw - Self.between, height: barSize.height)
-            for s in live where s !== t { s.view.isHidden = true; s.sendSize(width: 0, shown: false) }
+            // (every other plugin, also one without a region whose banner this takeover took the bar from)
+            for s in PluginHost.shared.sessions where s.greeted && s !== t { s.view.isHidden = true; s.sendSize(width: 0, shown: false) }
             if t.view.frame != f { t.view.frame = f }
             t.view.isHidden = false
             t.sendSize(width: f.width, shown: true)
@@ -201,6 +208,7 @@ final class BarView: NSView {
         underToast = region
         let f = region.map { content.convert($0.frame, to: self) } ?? bounds.insetBy(dx: Self.edge, dy: 0)
         toastView.frame = f
+        toastView.isHidden = false
         let h = ceil(toastLabel.intrinsicContentSize.height)
         toastLabel.frame = NSRect(x: 8, y: ((f.height - h) / 2).rounded(), width: f.width - 16, height: h)
         NSAnimationContext.runAnimationGroup { c in
@@ -210,11 +218,14 @@ final class BarView: NSView {
         }
         toastTimer?.invalidate()
         toastTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
-            NSAnimationContext.runAnimationGroup { c in
+            NSAnimationContext.runAnimationGroup({ c in
                 c.duration = 0.3
                 self?.toastView.animator().alphaValue = 0
                 self?.underToast?.animator().alphaValue = 1
-            }
+            }, completionHandler: {
+                guard let self, self.toastTimer?.isValid != true else { return }     // not when a newer toast is up
+                self.toastView.isHidden = true
+            })
         }
     }
 

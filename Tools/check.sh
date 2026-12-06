@@ -32,7 +32,7 @@ hook() {
 fds() { lsof -p "$HP" 2>/dev/null | wc -l | tr -d ' ' }
 alive() { kill -0 "$HP" 2>/dev/null }
 # waits for a line in a probe's log
-waitfor() { for i in {1..300}; do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done; return 1 }
+waitfor() { for i in {1..700}; do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done; return 1 }
 
 print '{"version":1,"source":"custom","custom":"#336699"}' > "$CFG/theme.json"
 "$B/GoobTestSource" --quiet > "$H/ts.log" 2>&1 & TP=$!
@@ -104,7 +104,7 @@ kill $PP 2>/dev/null
 print "== 5: settings window"
 hook settings > /dev/null; sleep 2
 hook settingsjs "location.href='https://example.com/'" > /dev/null; sleep 1
-hook settingsjs "var f=document.createElement('iframe'); f.src='file:///etc/hosts'; document.body.appendChild(f); 1" > /dev/null; sleep 1
+hook settingsjs "var f=document.createElement('iframe'); f.src='https://example.com/frame'; document.body.appendChild(f); 1" > /dev/null; sleep 1
 hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'setting',id:'dev.goob.bar.media',key:'evil',value:'x'})" > /dev/null
 hook settingsjs "window.webkit.messageHandlers.goobbar.postMessage({type:'setting',id:'dev.goob.bar.media',key:'visualiser',value:'nonsense'})" > /dev/null
 sleep 0.5

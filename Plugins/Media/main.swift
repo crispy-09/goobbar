@@ -9,7 +9,8 @@
 //             when a song starts, "NEXT" with the next song near the end, ♪ in instrumental breaks, the title when
 //             there are no lyrics; the progress line along the bottom; the visualiser behind the line or beside
 //             the cover. Swipe the line for the next or previous song.
-//   controls  previous / play / next, times and a seek bar, and buttons for speed, up next and the source.
+//   controls  previous / play / next, times and a seek bar, and buttons for like, up next and the source (the
+//             player's own volume and speed when switched on; what doesn't fit a narrow region is left out).
 //   queue     what plays next, as pills; tap one to play it, swipe them to page.
 //   sources   the connected sources; tap one to show it.
 //   idle      a dim note when a source is there but has nothing loaded; nothing at all without a source.
@@ -48,8 +49,10 @@ plugin.settings = [
     toggle("queue", "Up Next", true, section: "Controls"),
     toggle("queueEdit", "Edit Up Next", true, section: "Controls"),
     toggle("like", "Like Button", true, section: "Controls"),
-    toggle("volume", "Volume", true, section: "Controls"),
-    toggle("speed", "Playback Speed", true, section: "Controls"),
+    // off by default: the strip's Volume is the Mac's, and these crowd the controls (new keys, so a value stored
+    // for the earlier switches, which were on by default, doesn't carry over)
+    toggle("controlsVolume", "Player Volume in the Controls", false, section: "Controls"),
+    toggle("controlsSpeed", "Playback Speed in the Controls", false, section: "Controls"),
     toggle("chooser", "Choose the Source", true, section: "Controls"),
     toggle("preferMusic", "Music Players Before Others", true, section: "Sources"),
     toggle("rememberSource", "Remember the Chosen Source", true, section: "Sources"),
@@ -250,11 +253,12 @@ func likeButton(_ s: Source) -> JSON? {
     return b
 }
 
-/// The pill on the right of the controls: speed, up next, the source; only what the source and the settings allow.
-func extras(_ s: Source) -> JSON? {
+/// The buttons on the right of the controls: like, speed, up next, the source; only what the source and the
+/// settings allow.
+func extras(_ s: Source, speed: Bool) -> JSON? {
     var items: [JSON] = []
     if on("like"), let b = likeButton(s) { items.append(b) }
-    if on("speed"), s.capabilities.contains("rate") {
+    if speed {
         let r = s.rate
         let t = (r * 100).rounded() == 100 ? "1×" : String(format: "%g×", (r * 100).rounded() / 100)
         items.append(["kind": "button", "id": "speed", "title": t, "width": 52])
@@ -296,27 +300,41 @@ func describe() -> [JSON] {
     switch mode {
     case .controls:
         let seekable = s.capabilities.contains("seek") && s.can("seek") && s.duration != nil
-        items.append(["kind": "group", "id": "transport", "style": "pill", "gap": 10, "items": [
+        // what fits: in a narrow region (the strip's ‹ open) the player's volume goes first, then speed, then the
+        // times and seek bar, rather than anything being squeezed (widths as the host lays them out)
+        var vol = on("controlsVolume") && s.volume != nil
+        var speed = on("controlsSpeed") && s.capabilities.contains("rate")
+        var times = s.duration != nil
+        func need() -> Double {
+            let extrasCount = (on("like") && s.liked != nil ? 1 : 0) + (on("queue") && s.capabilities.contains("queue") ? 1 : 0)
+                + (on("chooser") && connectedSources.count > 1 ? 1 : 0)
+            let extrasW = extrasCount == 0 && !speed ? 0.0 : 12 + 4 + 44 * Double(extrasCount) + (speed ? 52 : 0)
+            return 40 + 136 + (times ? 12 + 42 + 8 + 80 + 8 + 42 : 0) + (vol ? 12 + 126 : 0) + extrasW
+        }
+        if need() > regionWidth { vol = false }
+        if need() > regionWidth { speed = false }
+        if need() > regionWidth { times = false }
+        items.append(["kind": "group", "id": "transport", "gap": 10, "items": [
             button("prev", symbol: "backward.fill", enabled: s.capabilities.contains("previous") && s.can("previous")),
             button("play", symbol: s.playing ? "pause.fill" : "play.fill", enabled: s.capabilities.contains("play") && (s.can("play") || s.can("pause")), size: 15),
             button("next", symbol: "forward.fill", enabled: s.capabilities.contains("next") && s.can("next")),
         ]])
-        if s.duration != nil {
+        if times {
             items.append(["kind": "time", "id": "elapsed", "show": "elapsed", "clock": clock, "gap": 12])
             items.append(["kind": "progress", "id": "scrub", "style": "bar", "width": "flex", "clock": clock, "seekable": seekable, "color": accent])
             items.append(["kind": "time", "id": "remaining", "show": "remaining", "clock": clock])
         } else {
-            items.append(["kind": "text", "id": "live", "width": "flex", "runs": titleRuns(s, dim: true), "gap": 12])
+            items.append(["kind": "text", "id": "live", "width": "flex", "runs": titleRuns(s, dim: true), "align": "left", "gap": 12])
         }
-        if on("volume"), let v = s.volume {
+        if vol, let v = s.volume {
             let sym = v < 0.01 ? "speaker.slash.fill" : v < 0.34 ? "speaker.wave.1.fill" : v < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
-            items.append(["kind": "group", "id": "vol", "style": "pill", "gap": 12, "items": [
+            items.append(["kind": "group", "id": "vol", "gap": 12, "items": [
                 ["kind": "symbol", "id": "volicon", "name": sym, "size": 11, "width": 26],
                 ["kind": "progress", "id": "volume", "style": "bar", "width": 84, "value": volumeShown ?? v, "seekable": true, "color": accent, "gap": 2],
                 ["kind": "spacer", "id": "volend", "width": 10, "gap": 0],
             ]])
         }
-        if let e = extras(s) { items.append(e) }
+        if let e = extras(s, speed: speed) { items.append(e) }
         return items
 
     case .queue:

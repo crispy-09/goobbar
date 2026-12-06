@@ -109,6 +109,7 @@ func can(_ s: Source, _ what: String) -> Bool {
 /// Builds the whole region and sends it. Called on every change that matters; text changes are matched by id
 /// on the host, so an unchanged line isn't redrawn.
 func refresh(force: Bool = false) {
+    defer { keepTicking() }
     guard plugin.connected else { return }
     let s = sources[shownId ?? ""]
     guard let s, s.track != nil else {
@@ -255,8 +256,18 @@ plugin.onTopic = { topic, from, msg in
 plugin.onWelcome = { _ in renderedLayout = ""; lineKey = ""; lastTrackKey = ""; uploadedArt = []; artFor = [:] }
 plugin.onDisconnect = { sources = [:]; shownId = nil }
 
-// line changes and the end of the title card come from the position, not from messages
-Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in refresh() }
+// Line changes, the end of the title card and the controls folding away come from the clock, not from messages,
+// so a 10 Hz timer runs while one of them can happen, and stops when nothing moves (paused, nothing shown).
+var ticker: Timer?
+func keepTicking() {
+    let s = sources[shownId ?? ""]
+    let moving = (s?.playing ?? false) || Date() < titleCardUntil || controls
+    if moving, ticker == nil {
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in refresh() }
+    } else if !moving, let t = ticker {
+        t.invalidate(); ticker = nil
+    }
+}
 signal(SIGPIPE, SIG_IGN)
 plugin.start()
 RunLoop.main.run()

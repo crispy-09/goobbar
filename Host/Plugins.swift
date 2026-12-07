@@ -894,7 +894,15 @@ final class Launcher {
         if !e.bundled {
             let req = firstPartyPlugins.contains(e.id) && cfg.approved[e.id] == nil ? Trust.firstParty(e.id) : cfg.approved[e.id]
             guard let req else { PluginHost.shared.noteInstalled(e); badSignature[e.id] = nil; return false }
+            // the program is opened before the check, so `start` can tell that what it starts is the file checked
+            dropChecked(e.id)
+            guard let opened = Self.openProgram(e.exe) else {
+                if badSignature[e.id] == nil { NSLog("GoobBar: not starting %@: its program isn't a plain file only this user can change", e.id) }
+                badSignature[e.id] = "Its program can be changed by others"
+                return false
+            }
             guard Trust.file(at: e.bundle, satisfies: req) else {
+                close(opened.fd)
                 if firstPartyPlugins.contains(e.id) && cfg.approved[e.id] == nil {
                     if badSignature[e.id] == nil { NSLog("GoobBar: not starting %@: not signed as GoobBar's own plugin", e.id) }
                     badSignature[e.id] = "Not signed as GoobBar's own plugin"
@@ -906,16 +914,62 @@ final class Launcher {
                 return false
             }
             badSignature[e.id] = nil
+            // a copy that started itself is already connected (one session per id)
+            guard !PluginHost.shared.connected(e.id) else { close(opened.fd); return false }
+            checked[e.id] = opened
+            return true
         }
-        // a copy that started itself is already connected (one session per id)
         return !PluginHost.shared.connected(e.id)
     }
 
+    /// An installed plugin's program as it was when its signature was checked: open, so `start` can compare it with
+    /// the file it is about to start (docs/plugin-protocol.md, "Where plugins come from").
+    private var checked: [String: (fd: Int32, st: stat)] = [:]
+    private func dropChecked(_ id: String) { if let c = checked.removeValue(forKey: id) { close(c.fd) } }
+
+    /// Opens a plugin's program without following a link: a regular file with one name, owned by this user, that
+    /// neither group nor others may write.
+    static func openProgram(_ u: URL) -> (fd: Int32, st: stat)? {
+        let fd = open(u.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid(), st.st_mode & 0o022 == 0, st.st_nlink == 1 else {
+            close(fd); return nil
+        }
+        return (fd, st)
+    }
+    /// The same file, unchanged: device, inode, size, and modification and change times.
+    static func unchanged(_ a: stat, _ b: stat) -> Bool {
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size
+            && a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec
+            && a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
+    }
+
     func startAll() {
+        // only this user may change what is in Plugins/ (a bundle added there has group and others' write taken off)
+        chmod(Self.installedDir.path, 0o700)
         for e in available() where running[e.id] == nil && restartAt[e.id] == nil && mayStart(e) { start(e) }
     }
 
     private func start(_ e: Entry) {
+        // an installed plugin starts only if its program is still the file whose signature was checked a moment ago,
+        // both as it was opened then and at its path now. macOS has no fexecve, so it is started by path: a swap in
+        // the moment between this and exec is still possible, and the connection's own signature check stops that
+        // program from connecting as the plugin
+        var held: (fd: Int32, st: stat)?
+        if !e.bundled {
+            held = checked.removeValue(forKey: e.id)
+            var now = stat(), there = stat()
+            guard let h = held, fstat(h.fd, &now) == 0, lstat(e.exe.path, &there) == 0,
+                  Self.unchanged(h.st, now), Self.unchanged(h.st, there) else {
+                if let h = held { close(h.fd) }
+                NSLog("GoobBar: not starting %@: its program changed after its signature was checked", e.id)
+                badSignature[e.id] = "Changed since you allowed it"
+                changed?()
+                return
+            }
+        }
+        defer { if let h = held { close(h.fd) } }
         let p = Process()
         p.executableURL = e.exe
         var env = ProcessInfo.processInfo.environment

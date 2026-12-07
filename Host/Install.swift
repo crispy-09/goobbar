@@ -99,6 +99,7 @@ enum PluginInstaller {
         let dir = Launcher.installedDir
         let fm = FileManager.default
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        chmod(dir.path, 0o700)
         guard PluginBundle.isDir(dir.path) else { return .failure(Problem(text: "GoobBar’s Plugins folder isn’t usable.")) }
         if src.deletingLastPathComponent().path == dir.path, src.lastPathComponent == "\(p.id).goobplugin" {
             return .success((p.id, p.name))                       // already in place
@@ -108,6 +109,7 @@ enum PluginInstaller {
         let tmp = dir.appendingPathComponent(".adding-\(UUID().uuidString).goobplugin")
         defer { try? fm.removeItem(at: tmp) }
         do { try fm.copyItem(at: src, to: tmp) } catch { return .failure(Problem(text: "GoobBar couldn’t copy that plugin.")) }
+        tighten(tmp)
         // (the same checks as the first time, all of them: what lies in Plugins/ is what was checked)
         guard case .success(let copy) = check(tmp, bundled: bundled), copy.id == p.id, walk(tmp) == nil else {
             return .failure(Problem(text: "The copy of that plugin didn’t check out; it wasn’t added."))
@@ -118,6 +120,18 @@ enum PluginInstaller {
         for u in old { try? fm.removeItem(at: u) }               // a link is removed, never followed
         do { try fm.moveItem(at: tmp, to: final) } catch { return .failure(Problem(text: "GoobBar couldn’t put that plugin in place.")) }
         return .success((p.id, p.name))
+    }
+
+    /// Takes group and others' write (and set-id bits) off everything in a copied bundle (links are left alone, never followed), so
+    /// only this user can change what the launcher checks and starts.
+    private static func tighten(_ b: URL) {
+        var paths = [b.path]
+        if let e = FileManager.default.enumerator(atPath: b.path) { for case let rel as String in e { paths.append(b.path + "/" + rel) } }
+        for p in paths {
+            var st = stat()
+            guard lstat(p, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK, st.st_mode & 0o7022 != 0 else { continue }
+            chmod(p, st.st_mode & 0o755)
+        }
     }
 
     /// The installed copies of a plugin in `Plugins/` (its folders, and any link named like one).

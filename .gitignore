@@ -1,2 +1,5 @@
 build/
 .DS_Store
+
+# The owner's working notes for coding assistants: local only.
+CLAUDE.md

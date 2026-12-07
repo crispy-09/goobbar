@@ -982,13 +982,14 @@ final class ItemList {
             Motion.setFrame(v, f)
             x += w
         }
+        // a surface behind the row: the region's rectangle, and for GoobBar's own plugins the bar's margins and the
+        // strip beside it too (RegionView.underlay); a progress line runs the same width, so it ends at the bar's
+        // edge and not where the strip's buttons begin
+        let u: (left: CGFloat, right: CGFloat) = (container as? RegionView)?.underlay ?? (0, 0)
         for l in lines where !l.isHidden {
-            let f = NSRect(x: r.minX, y: 0, width: r.width, height: 2)
+            let f = NSRect(x: r.minX - u.left, y: 0, width: r.width + u.left + u.right, height: 2)
             if l.frame != f { l.frame = f }
         }
-        // a surface behind the row: the region's rectangle, and for GoobBar's own plugins the bar's margins and the
-        // strip beside it too (RegionView.underlay)
-        let u: (left: CGFloat, right: CGFloat) = (container as? RegionView)?.underlay ?? (0, 0)
         let under = NSRect(x: r.minX - u.left, y: r.minY, width: r.width + u.left + u.right, height: r.height)
         for b in behind where !b.isHidden { if b.frame != under { b.frame = under } }
     }

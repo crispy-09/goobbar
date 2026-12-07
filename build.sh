@@ -37,7 +37,8 @@ if [[ "$SIGN" != "-" ]]; then
   TMP=$(mktemp -d)
   echo 'print(0)' > "$TMP/p.swift"
   swiftc "$TMP/p.swift" -o "$TMP/probe" 2>/dev/null
-  codesign --force -s "$SIGN" "$TMP/probe" 2>/dev/null
+  codesign --force -s "$SIGN" "$TMP/probe" 2>/dev/null || {
+    rm -rf "$TMP"; echo "can't sign with GOOBBAR_SIGN_ID's identity: not found in your keychain, or not usable for code signing (security find-identity -v -p codesigning)" >&2; exit 1 }
   TEAM=$(codesign -dv "$TMP/probe" 2>&1 | sed -n 's/^TeamIdentifier=//p')
   rm -rf "$TMP"
   [[ "$TEAM" =~ ^[A-Z0-9]{10}$ ]] || { echo "warning: no Team ID in that identity's certificate; nothing will connect" >&2; TEAM="" }

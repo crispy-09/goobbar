@@ -86,7 +86,7 @@ refuse_if_running() {
   local pids
   pids=$(running_from "$1")
   if [ -n "$pids" ]; then
-    die "GoobBar is running from $1 (process $pids). Quit it first (its menu bar item → Quit GoobBar), then run this again. This script never stops it for you."
+    die "GoobBar is running from $1 (process ${pids% }). Quit it first (its menu bar item → Quit GoobBar), then run this again. This script never stops it for you."
   fi
 }
 
@@ -117,7 +117,8 @@ if [ "$UNINSTALL" = 1 ]; then
   refuse_if_running "$DEST"
   rm -rf "$DEST"
   note "Removed $DEST."
-  [ ! -f "$SAVED" ] || rm -f "$SAVED"
+  # forget the remembered options only when they are for this copy
+  if [ -f "$SAVED" ] && grep -qxF "DEST_DIR=$DEST_DIR" "$SAVED"; then rm -f "$SAVED"; fi
   where_data_lives
   exit 0
 fi

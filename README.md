@@ -12,6 +12,14 @@ GoobBar takes over the MacBook Pro's Touch Bar and shows plugins on it: separate
 
 ## Install
 
+**The short way: one command that builds and installs, and updates when you run it again.**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/crispy-09/goobbar/master/scripts/get.sh | sh -s -- --sign-id "<your signing identity>"
+```
+
+It keeps the source in `~/.local/share/goob/src/GoobBar`, builds, and installs as `scripts/install.sh` does (the signing identity is explained below; `--adhoc` instead gives a build that shows no plugins). Run again, with or without the options (they are remembered), it fetches what is new and rebuilds only if something changed. From a checkout, `scripts/get.sh` does the same with that checkout.
+
 **There are no binary releases and no automatic updater.** GoobBar isn't notarised, and since it uses private Touch Bar calls it can't be on the App Store; you build it yourself from this repository with your own signing identity, and update it with a script.
 
 You need:

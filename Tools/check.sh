@@ -1,14 +1,14 @@
 #!/bin/zsh
 # Tools/check.sh [build-dir]: the security and robustness checks from the review, run live against a second,
 # preview-only host with its own folder (GOOBBAR_HOME), so it can run beside the GoobBar on the Touch Bar.
-# Needs a development build (`./build.sh build/dev`). Prints PASS/FAIL per check and exits non-zero on a failure.
+# Needs a development build with the test tools (`GOOBBAR_TEST_TOOLS=1 ./build.sh build/dev`). Prints PASS/FAIL per check and exits non-zero on a failure.
 # Sections 4b, 16 and 21 take the keyboard for a moment (eight times, once and once) (a reply typed on the bar), and 4b brings
 # Finder forward twice (and the app that was in front back after): don't type meanwhile.
 # Leaves nothing behind: the host, the test source and the probes are stopped and the folder removed.
 set -u
 cd "${0:A:h}/.."
 B="${1:-build/dev}"
-[[ -x "$B/GoobBar.app/Contents/MacOS/GoobBar" && -x "$B/GoobProbeFirstParty" ]] || { echo "build $B first (./build.sh $B)"; exit 2 }
+[[ -x "$B/GoobBar.app/Contents/MacOS/GoobBar" && -x "$B/GoobProbeFirstParty" && -x "$B/GoobTestSource" ]] || { echo "build $B first (GOOBBAR_TEST_TOOLS=1 ./build.sh $B)"; exit 2 }
 H=$(mktemp -d /tmp/goobbar-check.XXXXXX)          # short: a socket path is at most 104 bytes
 CFG="$H/theme"; mkdir -p "$CFG"
 export GOOBBAR_HOME="$H" GOOBBAR_SOCKET="$H/plugins.sock"
@@ -87,7 +87,7 @@ for g in takeover ask topic:media; do hook grant dev.goob.probe $g on > /dev/nul
 PP=$!
 sleep 3
 d=$(hook dump)
-expect "print -r -- \"\$d\" | grep -q 'takeover=dev.goob.probe .*guard=true guardLabel=dev.goob.probe (not signed by a developer)'" "the host draws ✕ and the plugin's signed name during a third-party takeover"
+expect "print -r -- \"\$d\" | grep -q 'takeover=dev.goob.probe .*guard=true guardLabel=Not signed by a developer · dev.goob.probe'" "the host draws ✕ and the plugin's signer and signed identifier during a third-party takeover, the signer first"
 if waitfor "$H/to.log" HOLDING; then hook grant dev.goob.probe takeover off > /dev/null; fi
 wait $PP
 grep -E "PASS|FAIL|held" "$H/to.log"
@@ -99,7 +99,7 @@ print "== 4: ask"
 PP=$!
 if waitfor "$H/ask.log" ASKED; then
   d=$(hook dump)
-  expect "print -r -- \"\$d\" | grep -q 'askOnBar=true typing=false key=false front=false askLabel=\"dev.goob.probe (not signed by a developer): '" "the question waits on the bar, named from the signature, without taking the keyboard"
+  expect "print -r -- \"\$d\" | grep -q 'askOnBar=true typing=false key=false front=false askLabel=\"Not signed by a developer · dev.goob.probe: '" "the question waits on the bar, named from the signature, without taking the keyboard"
   sleep 1
   hook askdismiss > /dev/null
 fi
@@ -127,7 +127,7 @@ expect "print -r -- \"\$d\" | grep -q 'askOnBar=true typing=false key=false'" "a
 expect "[[ \"\$(hook type stolen)\" == 'not typing' ]]" "and nothing can be typed yet"
 hook askopen > /dev/null; sleep 0.7
 d=$(state)
-expect "print -r -- \"\$d\" | grep -q 'typing=true key=true front=true askLabel=\"dev.goob.probe (not signed by a developer) · '" "Reply on the bar: the line is typed on the bar under the plugin's signed name, the host's hidden window has the keyboard"
+expect "print -r -- \"\$d\" | grep -q 'typing=true key=true front=true askLabel=\"Not signed by a developer · dev.goob.probe · '" "Reply on the bar: the line is typed on the bar under the plugin's signed name, the host's hidden window has the keyboard"
 hook key escape > /dev/null; sleep 0.4
 expect "grep -q 'answer: none' '$H/rp.log' && state | grep -q 'asking=false askOnBar=false typing=false key=false'" "Escape cancels and lets go of the keyboard"
 kill $RP 2>/dev/null
@@ -273,6 +273,12 @@ d=$(hook dump)
 expect "print -r -- \"\$d\" | grep -q 'launcher dev.example.weather: Waiting' && ! grep -q 'dev.example.weather' $H/config.json" "an added third-party plugin waits to be allowed (nothing approved)"
 hook approve dev.example.weather > /dev/null; sleep 1.5
 expect "hook dump | grep -q 'launcher dev.example.weather: Running'" "allowed, it runs"
+expect "[[ \$(stat -f %Lp $H/Plugins) == 700 ]] && [[ -z \$(find $H/Plugins/dev.example.weather.goobplugin -perm -g+w -o -perm -o+w) ]]" "Plugins/ is 0700 and nothing in an added bundle is writable by group or others"
+# a program that others could change isn't started: made group-writable, then ended (the launcher would restart it)
+chmod g+w $H/Plugins/dev.example.weather.goobplugin/Contents/MacOS/GoobProbe
+WP=$(pgrep -f "$H/Plugins/dev.example.weather.goobplugin/Contents/MacOS/GoobProbe"); [[ -n "$WP" ]] && kill $WP; sleep 2.5
+expect "hook dump | grep -q 'launcher dev.example.weather: Its program can be changed by others'" "an installed plugin whose program is group-writable isn't started again"
+chmod g-w $H/Plugins/dev.example.weather.goobplugin/Contents/MacOS/GoobProbe
 expect "[[ \$(hook removeplugin dev.goob.bar.media) == refused ]]" "a built-in plugin can't be removed"
 expect "[[ \$(hook removeplugin dev.example.weather) == removed && ! -e $H/Plugins/dev.example.weather.goobplugin ]] && ! grep -q 'dev.example.weather' $H/config.json" "Remove deletes the copy, its approval and its settings"
 sleep 3
@@ -457,7 +463,7 @@ hook grant dev.goob.probe toast on > /dev/null; hook takeoverforget > /dev/null
 "$B/GoobProbe" abuse toast > "$H/ta.log" 2>&1; sleep 0.2
 d=$(hook dump)
 expect "grep -q 'TOASTS ok=2 busy=4' '$H/ta.log'" "six toasts at once from a third-party plugin: two shown, the rest turned down (busy)"
-expect "print -r -- \"\$d\" | grep -q 'toast=\"dev.goob.probe (not signed by a developer): toast 2\" toastShown=true wide=false'" "its toast is named from its signature and isn't across the whole bar, though it has no region of its own"
+expect "print -r -- \"\$d\" | grep -q 'toast=\"Not signed by a developer · dev.goob.probe: toast 2\" toastShown=true wide=false'" "its toast is named from its signature (the signer first) and isn't across the whole bar, though it has no region of its own"
 sleep 4.5
 "$B/GoobProbe" banner normal 20 hold > "$H/tb.log" 2>&1 & TB=$!
 waitfor "$H/tb.log" "takeover normal: true"; sleep 0.4
@@ -517,6 +523,36 @@ else
   fail "the leave probe didn't start"
 fi
 kill $LP 2>/dev/null
+
+print "== 24: requests to sources: only the contract's playback requests, show and playItems only from GoobBar's own plugins"
+hook grant dev.goob.probe topic:media:command on > /dev/null
+"$B/GoobProbe" abuse commands > "$H/cm.log" 2>&1
+grep -E "PASS|FAIL" "$H/cm.log"; FAILS=$((FAILS + $(grep -c '^[0-9]* FAIL' "$H/cm.log")))
+expect "grep -q 'ALL PASS' '$H/cm.log'" "a third-party plugin's show, playItems, devices and made-up requests are refused, getState passes"
+"$B/GoobProbeFirstParty" abuse commands > "$H/cf.log" 2>&1
+grep -E "PASS|FAIL" "$H/cf.log"; FAILS=$((FAILS + $(grep -c '^[0-9]* FAIL' "$H/cf.log")))
+expect "grep -q 'ALL PASS' '$H/cf.log'" "GoobBar's own plugin still sends show (the Library button); devices is refused for it too"
+
+print "== 25: a long identifier made to look like a GoobBar banner doesn't hide who signed it"
+LI="$H/GoobLink.incoming-call.from-contact"; cp "$B/GoobProbe" "$LI"
+codesign --force --identifier GoobLink.incoming-call.from-contact -s - "$LI" 2>/dev/null
+"$LI" abuse toast > /dev/null 2>&1; sleep 0.3          # listed as waiting
+hook approve GoobLink.incoming-call.from-contact > /dev/null
+for g in toast takeover; do hook grant GoobLink.incoming-call.from-contact $g on > /dev/null; done
+hook takeoverforget > /dev/null; sleep 4
+"$LI" abuse toast > /dev/null 2>&1; sleep 0.2
+d=$(hook dump | grep '^toast=')
+expect "print -r -- \"\$d\" | grep -q 'toast=\"Not signed by a developer · GoobLink.incoming-call.from-contact: toast'" "its toast starts with the signer's mark, then the whole identifier where there is room"
+sleep 4
+"$LI" banner normal 10 hold > "$H/li.log" 2>&1 & LB=$!
+if waitfor "$H/li.log" "takeover normal: true"; then
+  sleep 0.4; d=$(hook dump)
+  g=$(print -r -- "$d" | sed -n 's/.*guardLabel=\(.*\) asking=.*/\1/p')
+  expect "[[ '$g' == 'Not signed by a developer · Goob'*'…'*'contact' ]]" "beside ✕ the mark is whole and the long identifier is shortened in the middle ($g)"
+else
+  fail "the long-id probe didn't take the bar"
+fi
+kill $LB 2>/dev/null; sleep 0.5
 
 alive || fail "the host is still running at the end"
 print

@@ -32,10 +32,13 @@ final class ThemeWatcher {
     private var stream: FSEventStreamRef?
     private var lastKey = ""
 
-    /// The config folder: GOOB_CONFIG_DIR (development only), the App Group container's `config/`, or for an ad hoc
-    /// build `~/Library/Application Support/Goob/config/`. Not created: a reader doesn't create it.
+    /// The config folder: GOOB_CONFIG_DIR (an absolute path, development builds only: a release build ignores it), the
+    /// App Group container's `config/`, or for an ad hoc build `~/Library/Application Support/Goob/config/`. Not
+    /// created: a reader doesn't create it.
     static var folder: URL? {
+        #if GOOB_DEBUG_HOOKS
         if let d = ProcessInfo.processInfo.environment["GOOB_CONFIG_DIR"], d.hasPrefix("/") { return URL(fileURLWithPath: d, isDirectory: true) }
+        #endif
         if let team = Trust.team {
             return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "\(team).dev.goob")?.appendingPathComponent("config", isDirectory: true)
         }

@@ -28,7 +28,7 @@ GoobBar is a macOS app that takes over the MacBook Pro's Touch Bar and shows **p
 ```sh
 GOOBBAR_SIGN_ID="<identity>" ./build.sh build/dev                     # development build: app, ad hoc probe
 GOOBBAR_SIGN_ID="<identity>" GOOBBAR_TEST_TOOLS=1 ./build.sh build/dev  # also the identity-signed test tools
-RELEASE=1 GOOBBAR_SIGN_ID="<identity>" ./build.sh <out>                # app only, no hooks, no tools
+RELEASE=1 GOOBBAR_SIGN_ID="<identity>" ./build.sh build/out                # app only, no hooks, no tools
 Tools/check.sh build/dev                                                # the live security checks: must stay all-PASS
 ```
 

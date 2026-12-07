@@ -8,6 +8,8 @@
 #                                   dev.goob.bar.visualizer, and as the host dev.goob.bar with the App Group): only
 #                                   when asked for, and best built into a scratch out-dir and deleted after testing
 #   RELEASE=1 ./build.sh          → GoobBar.app only (never any tool; with GOOBBAR_TEST_TOOLS=1 it refuses)
+#   GOOBBAR_SETTINGS_PAGE=committed  → use the committed Settings/settings.html instead of rebuilding it
+# The output goes only to out-dir (default build/): build another copy elsewhere rather than over a running one.
 # Signing: GOOBBAR_SIGN_ID names a code-signing identity (SHA-1 or name). Without one everything is signed ad hoc,
 # and ad hoc builds check nobody, so they connect to nothing (by design: see docs/plugin-protocol.md, "Trust").
 # All three programs get the App Group entitlement `<TeamID>.dev.goob` (the media sources' runtime folder); the
@@ -57,9 +59,10 @@ mkdir -p "$NEW/Contents/MacOS" "$PLUG/Contents/MacOS"
 cp Resources/Host-Info.plist "$NEW/Contents/Info.plist"
 cp Resources/Media-Info.plist "$PLUG/Contents/Info.plist"
 # the settings window's page (the shared web UI, Settings/): rebuilt when node and GoobKit's packages are here,
-# else the copy in the repository is used
+# else the copy in the repository is used; GOOBBAR_SETTINGS_PAGE=committed always uses the committed copy and
+# leaves the working tree untouched (scripts/install.sh does this)
 mkdir -p "$NEW/Contents/Resources"
-if command -v node >/dev/null && [[ -d ../GoobKit/node_modules/vite ]]; then node Settings/build.mjs >/dev/null || { rm -rf "$NEW"; echo "settings page build failed" >&2; exit 1 }; fi
+if [[ "${GOOBBAR_SETTINGS_PAGE:-}" != committed ]] && command -v node >/dev/null && [[ -d ../GoobKit/node_modules/vite ]]; then node Settings/build.mjs >/dev/null || { rm -rf "$NEW"; echo "settings page build failed" >&2; exit 1 }; fi
 cp Settings/settings.html "$NEW/Contents/Resources/settings.html"
 cp Resources/MenuBarIcon.png "$NEW/Contents/Resources/MenuBarIcon.png"
 cp Resources/AppIcon.icns "$NEW/Contents/Resources/AppIcon.icns"   # drawn by GoobKit's tools/icons/make.py

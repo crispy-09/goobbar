@@ -7,17 +7,61 @@ GoobBar takes over the MacBook Pro's Touch Bar and shows plugins on it: separate
 **It relies on private, undocumented macOS Touch Bar calls** (AppKit's system modal Touch Bar and DFRFoundation, all listed in [`docs/seam.md`](docs/seam.md)), which Apple may change or remove in any macOS update. For that reason it **cannot go on the Mac App Store**, and a macOS update may stop it working.
 
 - **Tested where:** macOS 27.2.1 on an Apple Silicon MacBook Pro with a Touch Bar, every program signed with one Apple Development certificate. Mostly driven in a preview window and through development hooks; it has run on the real Touch Bar, but no finger has used it day to day. Not tried: Intel Macs, other macOS versions, a Developer ID build, a plugin signed by another developer. Details in "What has been checked" below.
-- **Build from a fresh clone** (macOS with the Xcode command line tools; plain `swiftc`, no Xcode project). GoobBar expects [GoobKit](../GoobKit) as a sibling folder for the settings page's sources and the contracts; without it (or without `npm install` there) the committed settings page is used.
+- **Install:** there are no ready-made downloads; `scripts/install.sh` builds GoobBar from this repository and installs it (see "Install"). You need a Mac with a Touch Bar and your own code-signing identity.
+- **Licence:** MIT (`LICENSE`); third-party code and assets in [`THIRD_PARTY.md`](THIRD_PARTY.md). Coding agents: [`AGENTS.md`](AGENTS.md). Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md). Security reports: [`SECURITY.md`](SECURITY.md).
 
-  ```sh
-  mkdir goob && cd goob
-  git clone <GoobKit repository> GoobKit && (cd GoobKit && npm install)   # optional, see above
-  git clone <GoobBar repository> GoobBar && cd GoobBar
-  GOOBBAR_SIGN_ID="<your Apple Development identity>" ./build.sh build/dev
-  GOOBBAR_PREVIEW=1 build/dev/GoobBar.app/Contents/MacOS/GoobBar   # the bar in a window, the Touch Bar untouched
-  ```
+## Install
 
-  `GOOBBAR_SIGN_ID` is the name or SHA-1 of your own Apple Development identity (`security find-identity -v -p codesigning`). Without one the build is signed ad hoc, runs, and connects to nothing, by design. Nothing plays until a media source runs: `GOOBBAR_TEST_TOOLS=1` also builds the test source (below). `RELEASE=1 ./build.sh` makes the app without development hooks.
+**There are no binary releases and no automatic updater.** GoobBar isn't notarised, and since it uses private Touch Bar calls it can't be on the App Store; you build it yourself from this repository with your own signing identity, and update it with a script.
+
+You need:
+
+- **A Mac with a Touch Bar** (a MacBook Pro from 2016 to 2022 that has one) and macOS 14 or newer (the app's stated minimum; only macOS 27.2 on Apple Silicon has been tried). GoobBar shows everything on the Touch Bar and has no on-screen version; the install script warns if it finds no Touch Bar.
+- **The Xcode command line tools** (`xcode-select --install`) or Xcode. GoobBar is built with plain `swiftc`; it has been built with Swift 6.4 on macOS 27.2, older toolchains weren't tried.
+- **A code-signing identity**, such as an Apple Development certificate (Xcode → Settings → Accounts makes one; `security find-identity -v -p codesigning` lists yours). GoobBar checks the signature of every program that connects to it and admits its own plugins and music players only when they are signed by the same team as itself (see "Signing" below).
+- Node is not needed: the install uses the settings page committed in the repository.
+
+```sh
+git clone https://github.com/crispy-09/goobbar GoobBar && cd GoobBar
+scripts/install.sh --sign-id "<your identity's name or SHA-1>"    # → ~/Applications/GoobBar.app
+open ~/Applications/GoobBar.app
+```
+
+`--system` installs to `/Applications`, `--prefix <folder>` anywhere else; `--help` lists everything. The script checks the tools, builds a release copy (`RELEASE=1`: no development hooks, no test tools) in a temporary folder, checks its signature, and only then puts it in place. **It refuses to replace a GoobBar that is running** and tells you to quit it (menu bar "g" → Quit GoobBar); it never stops it for you. To start GoobBar with your Mac, turn on **Open at Login** in its settings (General).
+
+### Signing
+
+- **With an identity that has a Team ID** (Apple Development; a Developer ID certificate hasn't been tried): everything works as described in this README. Music players and plugins of the Goob team (GoobMusic, GoobLink's plugin) connect only when they are built and signed by **the same team** as your GoobBar; plugins by other developers connect after you allow them in the settings.
+- **Ad hoc** (`scripts/install.sh --adhoc`, no identity): the app runs and shows its settings window, but it **admits no plugins at all, not even its own Now Playing plugin**, connects to no music player, and can't add plugins (the host has no team to check others against, and the bundled plugin has no host team pinned, so it never connects). What is left is at most the bar's own buttons at the right end (brightness, volume and the others). Its suite theme is read from the unsigned apps' folder, not shared with signed Goob apps. The script stops without `--adhoc` when no identity is given, and stops if the identity has no Team ID.
+
+## Update
+
+```sh
+cd GoobBar
+scripts/update.sh
+```
+
+It runs `git pull --ff-only` and, if anything new arrived, builds and installs it with the options of your last `scripts/install.sh` (remembered in `.install-options` in the clone, which git ignores; it names your signing identity). It stops without changing anything when the clone has local changes or has diverged from the remote. Quit GoobBar before updating (the install refuses to replace a running copy) and open it again afterwards. `--rebuild` reinstalls even when nothing new arrived.
+
+## Uninstall
+
+```sh
+scripts/install.sh --uninstall          # with the same --system or --prefix as the install, or --saved
+```
+
+This removes the app only. Your settings and added plugins stay in `~/Library/Application Support/GoobBar/` (`config.json`, `Plugins/`), the Now Playing plugin's remembered source in the `dev.goob.bar.media` defaults, and the suite theme (shared with the other Goob apps) in the Goob App Group container; the script prints where. If Open at Login was on, turn it off first, or remove GoobBar under System Settings → General → Login Items.
+
+## Building for development
+
+```sh
+mkdir goob && cd goob
+git clone https://github.com/crispy-09/goobkit GoobKit && (cd GoobKit && npm install)   # for the settings page's sources
+git clone https://github.com/crispy-09/goobbar GoobBar && cd GoobBar
+GOOBBAR_SIGN_ID="<your identity>" ./build.sh build/dev
+GOOBBAR_PREVIEW=1 build/dev/GoobBar.app/Contents/MacOS/GoobBar   # the bar in a window, the Touch Bar untouched
+```
+
+GoobBar expects GoobKit as a sibling folder named `GoobKit` for the settings page's sources and the contracts; without it (or without `npm install` there) the committed settings page is used. Without `GOOBBAR_SIGN_ID` the build is signed ad hoc, runs, and connects to nothing, by design. Nothing plays until a media source runs: `GOOBBAR_TEST_TOOLS=1` also builds the test source. More in "Build and run" below, and the rules for working on it in [`AGENTS.md`](AGENTS.md).
 
 ## About
 
@@ -87,6 +131,8 @@ The settings window, in GoobKit's framed window (test data; the accent is a test
 | `Tools/TestSource/` | `GoobTestSource`, a media source (GoobKit contract) that plays back fixed data. A development tool, not shipped. |
 | `Tools/Probe/` | `GoobProbe`, a test plugin, not shipped (also built as the bundle `Probe.goobplugin`): a well-behaved third-party plugin for the trust path (`trust`, with two settings), and a hostile one that sends broken numbers, oversized descriptions and floods (`hostile <case>`). |
 | `build.sh` | Builds and signs the host with the media plugin, and the tools. |
+| `scripts/install.sh`, `scripts/update.sh` | Install a release build (default `~/Applications/GoobBar.app`), uninstall it, and update it from git. |
+| `licenses/` | The licence texts of the third-party code in the settings page, copied into the app. |
 
 ## How it fits together
 
@@ -119,7 +165,7 @@ GOOBBAR_PREVIEW=1 build/dev/GoobBar.app/Contents/MacOS/GoobBar   # the host; it 
 - `./build.sh build/dev` builds a development copy elsewhere, so `build/GoobBar.app` (the one on the Touch Bar) isn't replaced under a running host. `Tools/check.sh build/dev` (which needs the test tools: `GOOBBAR_TEST_TOOLS=1 ./build.sh build/dev`) runs the security checks against a second, preview-only host (`GOOBBAR_HOME`, development builds only), beside the real one.
 - The development build also makes `Probe.goobplugin`, the probe as an ad hoc plugin bundle (`dev.goob.probe`, with two settings of its own), for trying Add Plugin… and Remove.
 - `RELEASE=1 ./build.sh` builds `GoobBar.app` only: the test source is left off the host's list of known sources, the debug hooks, `GOOBBAR_HOME` and `GOOB_CONFIG_DIR` are compiled out of the host, and neither the test source nor the probes are built.
-- GoobBar is not installed anywhere and has no launch agent; **Open at Login** (General, off by default) registers the app itself as a login item with `SMAppService.mainApp`, the way a signed app does it, and turning it off unregisters it.
+- `scripts/install.sh` installs a release build (see "Install"); GoobBar has no launch agent. **Open at Login** (General, off by default) registers the app itself as a login item with `SMAppService.mainApp`, the way a signed app does it, and turning it off unregisters it.
 - The settings page is rebuilt by `build.sh` when node and GoobKit's packages (`../GoobKit/node_modules`) are there (`node Settings/build.mjs`; `Settings/node_modules` is a link to GoobKit's); otherwise the committed `Settings/settings.html` is copied as it is.
 - **While LyricsBar runs, GoobBar leaves the Touch Bar to it** and its menu bar menu and settings say so, with "Take the Touch Bar" to override. Two system modal bars take the bar from each other on every app switch.
 - Quitting (menu, or `SIGTERM`) takes the bar and the tray item away and stops the bundled plugins.
@@ -330,7 +376,7 @@ The bar part of LyricsBar was compared behaviour by behaviour (its `BarView` and
 - **Spotify hand-over and phone notifications** belong to future sources and GoobLink's plugin, not to the media plugin.
 - **The visualiser** follows only the levels a source sends; LyricsBar taps the system's audio itself.
 
-**What stands between GoobBar and daily use:** a finger on the glass for a day (touch feel, swipes, holding and dragging in the strip), a real display sleep and wake on the bar, GoobMusic offering `like`, `queueEdit` and `levels` (being added), GoobLink's plugin (notifications, transfers, calls, hand-over) on the host's takeover and ask, a source for music outside GoobMusic (Spotify, browsers) with lyrics, and installing it (copying the app somewhere and turning on Open at Login).
+**What stands between GoobBar and daily use:** a finger on the glass for a day (touch feel, swipes, holding and dragging in the strip), a real display sleep and wake on the bar, GoobMusic offering `like`, `queueEdit` and `levels` (being added), GoobLink's plugin (notifications, transfers, calls, hand-over) on the host's takeover and ask, a source for music outside GoobMusic (Spotify, browsers) with lyrics, and installing it for daily use (`scripts/install.sh`, then Open at Login).
 
 ## Ideas
 
@@ -387,3 +433,7 @@ Still to get right: which source wins when two play at once (the user's pick in 
 
 - **Name and bundle id:** `dev.goob.bar` (and `dev.goob.bar.media`) are in use now; the legacy app has an id of its own, which GoobBar only uses to leave the bar to it while it runs. Fine to keep?
 - **Third-party sources and plugins outside the team** can't hold the App Group entitlement, so they can't reach the media sources' folder (plugins can reach GoobBar's socket). Settled for plugins; for sources it's GoobKit's question.
+
+## Licence
+
+GoobBar is under the [MIT licence](LICENSE). Its settings page contains Svelte (MIT), Lucide icons (ISC), GoobKit (MIT) and part of Material Color Utilities (Apache-2.0); their licence texts are in [`licenses/`](licenses/) and inside the built app, and [`THIRD_PARTY.md`](THIRD_PARTY.md) lists them with their origins.

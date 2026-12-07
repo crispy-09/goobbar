@@ -38,6 +38,64 @@ func bakedSymbol(_ name: String, _ size: CGFloat, _ color: NSColor = .white, wei
     return img
 }
 
+/// Who a plugin is, as the host names it on the bar (PluginSession.trustName, from its signature, never from its own
+/// `hello`): for a third-party plugin `mark` says who signed it ("Not signed by a developer", "Team ABCDE12345"),
+/// `shortMark` is the same in fewer letters, and `name` is its signed identifier; GoobBar's own plugins have no mark
+/// and go by their name.
+struct TrustName: Equatable {
+    let mark: String?, shortMark: String?, name: String
+    /// As plain text (the debug dump).
+    var plain: String { mark.map { "\($0) · \(name)" } ?? name }
+}
+
+/// The signer's mark is drawn in amber, a colour nothing else the host draws uses, so it reads as the host's and not
+/// as part of a plugin's own text.
+let trustMarkColor = NSColor(srgbRed: 1, green: 0.78, blue: 0.3, alpha: 1)
+
+/// One line of the host's that names a plugin: `who`, then `joiner` and `rest` (a toast's text, a question), fitted to
+/// `width` points. A third-party plugin's mark comes first and is never cut (the short mark when the long one leaves no
+/// room); the identifier after it is shortened in its middle when it doesn't fit, keeping its start and end; `rest`
+/// gets what is left and is cut at its end. Since the mark leads, an identifier made to look like one of GoobBar's own
+/// banners ("GoobLink.incoming-call.from-contact") never starts the line and never pushes the mark off it.
+func trustLine(_ who: TrustName?, joiner: String = ": ", rest: String, font: NSFont, color: NSColor, width: CGFloat,
+               alignment: NSTextAlignment = .natural) -> NSAttributedString {
+    let plain: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+    func w(_ s: String, _ a: [NSAttributedString.Key: Any]) -> CGFloat { ceil((s as NSString).size(withAttributes: a).width) }
+    let out = NSMutableAttributedString()
+    if let who {
+        if let long = who.mark {
+            var markAttrs = plain; markAttrs[.foregroundColor] = trustMarkColor
+            let sep = " · ", minName = w("ab…yz", plain)
+            let mark = w(long, markAttrs) + w(sep, plain) + minName > width ? who.shortMark ?? long : long
+            let room = max(0, width - w(mark, markAttrs) - w(sep, plain))
+            // the identifier gets what the rest doesn't need, and at least half of what follows the mark
+            let restW = rest.isEmpty ? 0 : w(joiner + rest, plain)
+            let name = middleFit(who.name, max(minName, room - min(restW, room / 2)), plain)
+            out.append(NSAttributedString(string: mark, attributes: markAttrs))
+            out.append(NSAttributedString(string: sep + name, attributes: plain))
+        } else {
+            out.append(NSAttributedString(string: who.name, attributes: plain))
+        }
+        if !rest.isEmpty { out.append(NSAttributedString(string: joiner + rest, attributes: plain)) }
+    } else {
+        out.append(NSAttributedString(string: rest, attributes: plain))
+    }
+    let p = NSMutableParagraphStyle(); p.alignment = alignment; p.lineBreakMode = .byTruncatingTail
+    out.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: out.length))
+    return out
+}
+
+/// `s` shortened in its middle ("dev.goob…from-contact") to fit `room` points, or whole when it fits.
+func middleFit(_ s: String, _ room: CGFloat, _ attrs: [NSAttributedString.Key: Any]) -> String {
+    func w(_ t: String) -> CGFloat { ceil((t as NSString).size(withAttributes: attrs).width) }
+    if w(s) <= room { return s }
+    let c = Array(s)
+    func cut(_ n: Int) -> String { let head = (n + 1) / 2; return String(c[0..<head]) + "…" + String(c[(c.count - (n - head))...]) }
+    var lo = 0, hi = c.count - 1                              // the most characters kept that still fit
+    while lo < hi { let mid = (lo + hi + 1) / 2; if w(cut(mid)) <= room { lo = mid } else { hi = mid - 1 } }
+    return cut(lo)
+}
+
 extension NSColor {
     convenience init?(hex: String?) {
         guard var h = hex?.trimmingCharacters(in: .whitespaces), h.hasPrefix("#") else { return nil }

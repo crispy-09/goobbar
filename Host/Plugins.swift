@@ -142,8 +142,8 @@ final class PluginSession {
             guard toastTokens >= 1 else { error(m, "busy", "Too many messages; wait a moment"); return }
             toastTokens -= 1
             let body = capped(text, Limits.textBytes)
-            host?.bar?.toast(first ? body : "\(verifiedName): \(body)", symbol: m.str("symbol").map { capped($0, 64) },
-                             seconds: m.num("seconds", in: 1...15) ?? 3, wide: first && region == nil)
+            host?.bar?.toast(body, symbol: m.str("symbol").map { capped($0, 64) }, seconds: m.num("seconds", in: 1...15) ?? 3,
+                             wide: first && region == nil, from: first ? nil : trustName)
             reply(m, ["type": "ok"])
         case "subscribe":
             guard let list = m.list("topics") as? [String], list.count <= 16 else { error(m, "invalid", "topics must be a list of names"); return }
@@ -489,17 +489,19 @@ final class PluginSession {
         return app.presented && !app.screensAsleep
     }
 
-    /// Who this plugin is, from its signature (never its own `hello` name): for the takeover and ask marks.
-    var verifiedName: String {
+    /// Who this plugin is, from its signature (never its own `hello` name): for the takeover guard, toasts and
+    /// questions. A third-party plugin is its signer's mark first, then its signed identifier (TrustName).
+    var trustName: TrustName {
         if isFirstParty(pluginId) {
             switch pluginId {
-            case "dev.goob.bar.media": return "Now Playing"
-            case "dev.goob.link", "dev.goob.link.bar", "dev.gooblink.mac": return "GoobLink"
-            case "dev.goob.bar.visualizer": return "Visualiser"
-            default: return pluginId
+            case "dev.goob.bar.media": return TrustName(mark: nil, shortMark: nil, name: "Now Playing")
+            case "dev.goob.link", "dev.goob.link.bar", "dev.gooblink.mac": return TrustName(mark: nil, shortMark: nil, name: "GoobLink")
+            case "dev.goob.bar.visualizer": return TrustName(mark: nil, shortMark: nil, name: "Visualiser")
+            default: return TrustName(mark: nil, shortMark: nil, name: pluginId)
             }
         }
-        return pluginId + (identity.team.map { " (team \($0))" } ?? " (not signed by a developer)")
+        if let t = identity.team { return TrustName(mark: "Team \(t)", shortMark: t, name: pluginId) }
+        return TrustName(mark: "Not signed by a developer", shortMark: "Unsigned", name: pluginId)
     }
 
     /// `behind`: how wide a `place: "behind"` surface is drawn (wider than the region when it reaches under the

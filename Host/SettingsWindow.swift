@@ -138,12 +138,13 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
         for id in placed where !ids.contains(id) { ids.append(id) }
         for e in entries where e.bundled && !ids.contains(e.id) { ids.append(e.id) }
         let rest = Set(entries.map(\.id) + connected.map(\.pluginId) + cfg.approved.keys + waiting.map(\.identifier) + cfg.denied).subtracting(ids)
-        // a third-party plugin the user hasn't allowed is shown by its signing identifier, never by its own name
-        // for itself (it could call itself anything); who signed it is beside it
-        func nameOf(_ id: String) -> String {
-            if !isFirstParty(id) && cfg.approved[id] == nil { return id }
-            return connected.first { $0.pluginId == id }?.name ?? entries.first { $0.id == id }?.name ?? id
+        // a third-party plugin is always titled by its signing identifier, with who signed it beside it, never by its
+        // own name for itself (it could call itself anything, "GoobLink" included); once allowed, that name is sent as
+        // `ownName` and shown only beside the identifier and signer
+        func ownName(_ id: String) -> String? {
+            connected.first { $0.pluginId == id }?.name ?? entries.first { $0.id == id }?.name
         }
+        func nameOf(_ id: String) -> String { isFirstParty(id) ? ownName(id) ?? id : id }
         ids += rest.sorted { nameOf($0).localizedCaseInsensitiveCompare(nameOf($1)) == .orderedAscending }
         return ids.map { id in
             let sess = connected.first { $0.pluginId == id }
@@ -179,6 +180,7 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
                            "replaces": waitingRec.map { cfg.approved[id] != nil && cfg.approved[id] != $0.requirement } ?? false,
                            "grants": ["toast", "takeover", "ask", "topic:media", "topic:media:command", "surface"].map { ["id": $0, "on": have.contains($0)] },
                            "settings": declared, "values": PluginSession.values(id, declared)]
+            if !first, cfg.approved[id] != nil, let n = ownName(id), n != id { o["ownName"] = n }
             if let i = placed.firstIndex(of: id), placed.count > 1 { o["place"] = ["index": i, "count": placed.count] }
             return o
         }
@@ -228,8 +230,10 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
             guard let self else { return }
             switch r {
             case .success(let (id, name)):
-                let waits = !isFirstParty(id) && cfg.approved[id] == nil
-                self.added = ["tone": "success", "id": id, "text": waits ? "Added \(name). It runs once you allow it." : "Added \(name)."]
+                // a third-party plugin is named by its checked identifier, never by the name its bundle gives itself
+                let first = isFirstParty(id), waits = !first && cfg.approved[id] == nil
+                let shown = first ? name : id
+                self.added = ["tone": "success", "id": id, "text": waits ? "Added \(shown). It runs once you allow it." : "Added \(shown)."]
             case .failure(let e):
                 self.added = ["tone": "error", "text": e.text]
             }

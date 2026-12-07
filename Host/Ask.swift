@@ -150,18 +150,19 @@ final class AskBarView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Who asks (from its signature) and what; the label is made from them for the width it has (trustLine: a
+    /// third-party plugin's signer mark first and whole, its identifier shortened, the prompt cut at its end).
+    private var who: TrustName?, prompt = ""
     /// "<plugin>: <prompt>" with Reply and ✕.
-    func showQuestion(_ text: String) {
+    func showQuestion(_ who: TrustName, _ prompt: String) {
         typing = false
-        label.font = .systemFont(ofSize: 14, weight: .semibold); label.textColor = .white
-        label.stringValue = text
+        self.who = who; self.prompt = prompt
         place()
     }
     /// "<plugin> · <prompt>", the line being typed, send and ✕.
-    func showTyping(_ title: String, accent: NSColor) {
+    func showTyping(_ who: TrustName, _ prompt: String, accent: NSColor) {
         typing = true
-        label.font = .systemFont(ofSize: 12, weight: .medium); label.textColor = NSColor.white.withAlphaComponent(0.7)
-        label.stringValue = title
+        self.who = who; self.prompt = prompt
         line.accent = accent
         bareButton(send, symbol: "paperplane.fill", size: 15, color: accent)
         place()
@@ -173,13 +174,20 @@ final class AskBarView: NSView {
         mark.frame = NSRect(x: 8, y: 7, width: 18, height: 16)
         no.frame = NSRect(x: w - 34, y: 0, width: 32, height: 30)
         if typing {
-            let lw = min(ceil(label.attributedStringValue.size().width) + 8, max(60, w * 0.42))
+            let font = NSFont.systemFont(ofSize: 12, weight: .medium), color = NSColor.white.withAlphaComponent(0.7)
+            // the label may take 42 % of the bar, and always room for the signer's mark and a little of the identifier
+            let markRoom = who?.mark.map { ceil(($0 + " · ab…yz" as NSString).size(withAttributes: [.font: font]).width) + 8 } ?? 60
+            let most = max(markRoom, w * 0.42)
+            label.attributedStringValue = trustLine(who, joiner: " · ", rest: prompt, font: font, color: color, width: most - 8)
+            let lw = min(ceil(label.attributedStringValue.size().width) + 8, most)
             label.frame = NSRect(x: 32, y: 7, width: lw, height: 16)
             send.frame = NSRect(x: w - 34 - 44, y: 0, width: 44, height: 30)
             field.frame = NSRect(x: 32 + lw + 8, y: 2, width: max(0, w - 34 - 44 - 4 - (32 + lw + 8)), height: 26)
             line.frame = field.bounds.insetBy(dx: 8, dy: 0)
         } else {
             reply.frame = NSRect(x: w - 34 - 86, y: 0, width: 80, height: 30)
+            label.attributedStringValue = trustLine(who, rest: prompt, font: .systemFont(ofSize: 14, weight: .semibold), color: .white,
+                                                    width: max(0, w - 32 - 128))
             label.frame = NSRect(x: 32, y: 6, width: max(0, w - 32 - 128), height: 18)
         }
     }
@@ -193,7 +201,7 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private weak var asker: PluginSession?
     private var request: JSON = [:]
     /// The plugin's name from its signature, and what it asks.
-    private var who = "", prompt = "", placeholder = "", initial = ""
+    private var who = TrustName(mark: nil, shortMark: nil, name: ""), prompt = "", placeholder = "", initial = ""
     private var catcher: KeyCatcher?
     private let input = CatcherText(frame: NSRect(x: 0, y: 0, width: 400, height: 24))
     private var previousApp: NSRunningApplication?
@@ -232,7 +240,7 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
         if asker != nil { finish(nil, reason: "replaced") }
         lastAsked[s.pluginId] = now
         asker = s; request = m
-        who = s.verifiedName
+        who = s.trustName
         prompt = oneLine(capped(m.str("prompt") ?? "", 200))
         placeholder = oneLine(capped(m.str("placeholder") ?? "", 100))
         initial = capped(m.str("text") ?? "", 1000)
@@ -260,10 +268,10 @@ final class Ask: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private func show() {
         guard let bar = PluginHost.shared.bar, phase != .idle else { return }
         if phase == .typing {
-            bar.askView.showTyping(prompt.isEmpty ? who : "\(who) · \(prompt)", accent: NSColor(hex: ThemeWatcher.shared.current.accent) ?? .white)
+            bar.askView.showTyping(who, prompt, accent: NSColor(hex: ThemeWatcher.shared.current.accent) ?? .white)
             mirror()
         } else {
-            bar.askView.showQuestion("\(who): \(prompt)")
+            bar.askView.showQuestion(who, prompt)
         }
         bar.showAsk(true)
     }

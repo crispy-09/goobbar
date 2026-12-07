@@ -55,6 +55,9 @@
       </SettingsRow>
     {/if}
     <SettingsRow title="Signed by" description={p.id}><span class="value">{p.signer}</span></SettingsRow>
+    {#if p.ownName}
+      <SettingsRow title="Calls itself" description="Its own name for itself, not checked by GoobBar"><span class="value">{p.ownName}</span></SettingsRow>
+    {/if}
   </SettingsGroup>
 
   {#each sections as sec (sec.name)}

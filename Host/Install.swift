@@ -55,13 +55,13 @@ enum PluginInstaller {
         guard b.pathExtension == "goobplugin" else { return .failure(Problem(text: "That isn’t a GoobBar plugin. Plugins end in .goobplugin.")) }
         guard let p = PluginBundle.read(b) else { return .failure(Problem(text: "That isn’t a GoobBar plugin, or it is damaged.")) }
         guard Trust.strict else { return .failure(Problem(text: "This copy of GoobBar isn’t signed, so it can’t add plugins.")) }
-        if bundled.contains(p.id) { return .failure(Problem(text: "\(p.name) is already built into GoobBar.")) }
+        if bundled.contains(p.id) { return .failure(Problem(text: "\(p.id) is already built into GoobBar.")) }
         guard Trust.file(at: b, satisfies: "identifier \"\(p.id)\"") else {
-            return .failure(Problem(text: "\(p.name) isn’t signed, or was changed after it was signed."))
+            return .failure(Problem(text: "That plugin isn’t signed, or was changed after it was signed."))
         }
         if Trust.file(at: b, satisfies: "anchor apple") { return .failure(Problem(text: "Apple’s own programs can’t be added as plugins.")) }
         if firstPartyPlugins.contains(p.id), !(Trust.firstParty(p.id).map { Trust.file(at: b, satisfies: $0) } ?? false) {
-            return .failure(Problem(text: "\(p.name) calls itself one of GoobBar’s own plugins but isn’t signed by Goob."))
+            return .failure(Problem(text: "\(p.id) is the name of one of GoobBar’s own plugins, but that plugin isn’t signed by Goob."))
         }
         return .success(p)
     }

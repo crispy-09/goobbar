@@ -273,20 +273,10 @@ final class BarView: NSView {
 
     /// `wide`: across the whole bar, edge to edge, over the strip (which is hidden for the while) and every region;
     /// otherwise over the main region. During a takeover a toast is never wide: it goes over the holder's region,
-    /// beside the host's guard.
-    func toast(_ text: String, symbol: String?, seconds: Double, wide: Bool = false) {
+    /// beside the host's guard. `from`: a third-party plugin's toast, named by its signature before the text (trustLine:
+    /// the signer's mark whole, the identifier shortened, then the text).
+    func toast(_ text: String, symbol: String?, seconds: Double, wide: Bool = false, from: TrustName? = nil) {
         let wide = wide && Takeover.shared.holder == nil
-        let a = NSMutableAttributedString()
-        if let symbol, let img = bakedSymbol(symbol, 13) {
-            let att = NSTextAttachment(); att.image = img
-            att.bounds = NSRect(x: 0, y: -2, width: img.size.width, height: img.size.height)
-            a.append(NSAttributedString(attachment: att)); a.append(NSAttributedString(string: "  "))
-        }
-        a.append(NSAttributedString(string: text.replacingOccurrences(of: "\n", with: " "), attributes: [
-            .font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.white]))
-        let p = NSMutableParagraphStyle(); p.alignment = .center; p.lineBreakMode = .byTruncatingTail
-        a.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: a.length))
-        toastLabel.attributedStringValue = a
         // the toast takes the main region's place (or the whole bar's: every region and the strip): what it
         // covers fades out under it, and back afterwards
         let region = mainRegion
@@ -305,6 +295,19 @@ final class BarView: NSView {
         }
         toastView.frame = f
         toastView.isHidden = false
+        let a = NSMutableAttributedString()
+        var room = f.width - 16
+        if let symbol, let img = bakedSymbol(symbol, 13) {
+            let att = NSTextAttachment(); att.image = img
+            att.bounds = NSRect(x: 0, y: -2, width: img.size.width, height: img.size.height)
+            a.append(NSAttributedString(attachment: att)); a.append(NSAttributedString(string: "  "))
+            room -= ceil(a.size().width)
+        }
+        a.append(trustLine(from, rest: text.replacingOccurrences(of: "\n", with: " "), font: .systemFont(ofSize: 15, weight: .semibold),
+                           color: .white, width: room, alignment: .center))
+        let p = NSMutableParagraphStyle(); p.alignment = .center; p.lineBreakMode = .byTruncatingTail
+        a.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: a.length))
+        toastLabel.attributedStringValue = a
         let h = ceil(toastLabel.intrinsicContentSize.height)
         toastLabel.frame = NSRect(x: 8, y: ((f.height - h) / 2).rounded(), width: f.width - 16, height: h)
         NSAnimationContext.runAnimationGroup { c in
@@ -361,7 +364,8 @@ final class BarView: NSView {
 }
 
 /// Drawn by the host at the left edge while a plugin holds the whole bar: ✕ gives the bar back (and keeps that
-/// plugin from taking it again for two minutes); a third-party plugin's name, from its signature, beside it.
+/// plugin from taking it again for two minutes); a third-party plugin's name, from its signature, beside it: the
+/// signer's mark first and whole, the identifier after it shortened in the middle when long (trustLine).
 final class TakeoverGuard: NSView {
     let close = NSButton()
     let label = NSTextField(labelWithString: "")
@@ -377,12 +381,15 @@ final class TakeoverGuard: NSView {
         addSubview(close); addSubview(label)
     }
     required init?(coder: NSCoder) { fatalError() }
+    /// The most the name may take; the mark always fits in it whole, and the identifier is shortened to fit.
+    static let labelWidth: CGFloat = 280
     /// Sets it up for `s` and returns the width it needs.
     func show(for s: PluginSession) -> CGFloat {
         let third = !isFirstParty(s.pluginId)
-        label.stringValue = third ? s.verifiedName : ""
+        label.attributedStringValue = trustLine(third ? s.trustName : nil, rest: "", font: .systemFont(ofSize: 12, weight: .medium),
+                                                color: NSColor.white.withAlphaComponent(0.75), width: Self.labelWidth)
         label.isHidden = !third
-        let lw = third ? min(220, ceil(label.intrinsicContentSize.width)) : 0
+        let lw = third ? min(Self.labelWidth, ceil(label.attributedStringValue.size().width) + 2) : 0
         close.frame = NSRect(x: 0, y: 0, width: 32, height: 30)
         label.frame = NSRect(x: 30, y: (30 - 16) / 2, width: lw, height: 16)
         return 32 + (third ? lw + 8 : 0)

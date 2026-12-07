@@ -28,7 +28,7 @@
         <span class="icon"><Icon size={18} strokeWidth={2} aria-hidden="true" /></span>
         <div class="text">
           <span class="name">{p.name}</span>
-          <span class="sub">{p.signer} · {p.status}</span>
+          <span class="sub">{#if p.ownName}Calls itself “{p.ownName}” · {/if}{p.signer} · {p.status}</span>
         </div>
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions (the controls take the keys) -->
         <div class="control" onclick={stop}>

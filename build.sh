@@ -67,6 +67,7 @@ if [[ "${GOOBBAR_SETTINGS_PAGE:-}" != committed ]] && command -v node >/dev/null
 cp Settings/settings.html "$NEW/Contents/Resources/settings.html"
 cp Resources/MenuBarIcon.png "$NEW/Contents/Resources/MenuBarIcon.png"
 cp Resources/AppIcon.icns "$NEW/Contents/Resources/AppIcon.icns"   # drawn by GoobKit's tools/icons/make.py
+cp -R licenses "$NEW/Contents/Resources/licenses"   # the licences of the third-party code in settings.html
 
 fail() { rm -rf "$NEW"; echo "build failed; $APP was left unchanged" >&2; exit 1 }
 clang -O2 -c Host/CShim/goobshm.c -o "$OUT/goobshm.o" || fail

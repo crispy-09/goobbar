@@ -1,6 +1,6 @@
 # The seam: what in LyricsBar is host, and what is content
 
-Read from `the legacy LyricsBar checkout/Sources` (branch `phone-notifications`), mainly `main.swift`, `TouchQueue.swift`, `Visualizer.swift`, `Speed.swift` and `Chooser.swift`. Line numbers are from that branch as read for this note and will drift.
+LyricsBar is the legacy app GoobBar grew out of: the author's earlier Touch Bar app, in a private repository. This note was read from its `Sources/`, mainly `main.swift`, `TouchQueue.swift`, `Visualizer.swift`, `Speed.swift` and `Chooser.swift`; line numbers are from the version read for this note and will drift.
 
 LyricsBar has no internal boundary between "the thing that owns the Touch Bar" and "what is on it". One view, `BarView` (`main.swift`, about 1,750 lines), holds every control, and the `App` delegate feeds it from files on disk (`state.json`, `current.txt`, `words.json`, `artwork.jpg`) and from the built-in player. The host part is small; most of the code is content.
 
@@ -10,8 +10,8 @@ LyricsBar has no internal boundary between "the thing that owns the Touch Bar" a
 
 An app's own `NSTouchBar` only shows while that app is frontmost. LyricsBar is an accessory app (`LSUIElement`), never frontmost, so it uses AppKit's private *system modal* bar instead: a bar that shows over every app's bar until it is minimised or dismissed. The sequence (`App.applicationDidFinishLaunching`, `main.swift` ~3500–3525):
 
-1. Create an `NSTouchBar` with one item (`com.crispy.lyricsbar.main`) whose view is the 1000 × 30 pt `BarView`; the delegate's `makeItemForIdentifier` returns it.
-2. Create a second item, the **tray item** (`com.crispy.lyricsbar.tray`): a 54 × 30 pt grey square with a ♪ (`ControlStripButton`), whose action brings the bar back.
+1. Create an `NSTouchBar` with one item (`<app id>.main`) whose view is the 1000 × 30 pt `BarView`; the delegate's `makeItemForIdentifier` returns it.
+2. Create a second item, the **tray item** (`<app id>.tray`): a 54 × 30 pt grey square with a ♪ (`ControlStripButton`), whose action brings the bar back.
 3. `NSTouchBarItem.addSystemTrayItem(tray)` (private): registers that item with the Control Strip.
 4. `DFRElementSetControlStripPresenceForIdentifier(trayId, true)` (private, DFRFoundation): makes the tray item actually appear in the Control Strip.
 5. `DFRSystemModalShowsCloseBoxWhenFrontMost(false)` (private): no ✕ close box at the bar's left edge.
@@ -45,8 +45,8 @@ AppKit delivers Touch Bar touches as `NSTouch` (`.direct`) to the view under the
 
 ### 4. Other host duties
 
-- **Single process, accessory app, launch agent** with `KeepAlive` (`com.crispy.lyricsbar`). Never quits on its own.
-- **The bar can't be kept awake.** TouchBarServer (root) turns it off about 75 s after the last *hardware* input; nothing an app can do changes that (tried and listed in `AGENTS.md`). The host has to expect its view to be off-glass and come back.
+- **Single process, accessory app, launch agent** with `KeepAlive`. Never quits on its own.
+- **The bar can't be kept awake.** TouchBarServer (root) turns it off about 75 s after the last *hardware* input; nothing an app can do changes that (tried and listed in the legacy app's notes). The host has to expect its view to be off-glass and come back.
 - **Signals and debug hooks** (`SIGHUP` + `debug.cmd`, `SIGUSR1/2`): test machinery, not something GoobBar copies into the shipped app. GoobBar has the same `SIGHUP` + `debug.cmd` hooks only in development builds (`Host/Debug.swift` is compiled with `GOOB_DEBUG_HOOKS`, which `build.sh` leaves out when `RELEASE=1`; checked: none of its strings are in a release binary).
 - **A `SIGHUP` that arrives before the handler is installed kills the process** (the default action; exit 129), and under a launch agent with `KeepAlive` launchd then restarts it, so a loop of `pkill -HUP` during start-up crash-loops LyricsBar (its `AGENTS.md`, "Gotchas"). GoobBar will have a launch agent one day, so its host ignores `SIGHUP` as the very first statement of `main.swift`, before anything else runs, in every build; development builds hand it to the debug hooks later. Checked: a release build survived two `SIGHUP`s and wrote nothing. The window before that first statement (process start-up, before `main`) can't be closed from Swift; a launch agent's plist should not send signals, and test scripts shouldn't send `SIGHUP` until the host has been up for a moment.
 - **Toasts** (`BarView.toast`, `phoneToast`): a short message that takes over the lyric line for N seconds. Today this is how GoobLink's notifications and transfer progress appear. In GoobBar a toast is a host feature any plugin can ask for.

@@ -61,6 +61,7 @@ cp Resources/Media-Info.plist "$PLUG/Contents/Info.plist"
 mkdir -p "$NEW/Contents/Resources"
 if command -v node >/dev/null && [[ -d ../GoobKit/node_modules/vite ]]; then node Settings/build.mjs >/dev/null || { rm -rf "$NEW"; echo "settings page build failed" >&2; exit 1 }; fi
 cp Settings/settings.html "$NEW/Contents/Resources/settings.html"
+cp Resources/MenuBarIcon.png "$NEW/Contents/Resources/MenuBarIcon.png"
 cp Resources/AppIcon.icns "$NEW/Contents/Resources/AppIcon.icns"   # drawn by GoobKit's tools/icons/make.py
 
 fail() { rm -rf "$NEW"; echo "build failed; $APP was left unchanged" >&2; exit 1 }

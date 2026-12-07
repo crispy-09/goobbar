@@ -29,6 +29,8 @@ final class SettingsWebView: WKWebView {
 final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     static let shared = SettingsWindow()
     private var window: NSWindow?
+    private var pressMonitor: Any?
+    private var lastPress: NSEvent?
     private var web: WKWebView?
     private var loaded = false
     /// Why the last Open at Login change failed (shown under the switch), or nil.
@@ -62,6 +64,14 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
         win.contentView = w
         win.isReleasedWhenClosed = false
         win.delegate = self
+        // The page covers the title bar, so the window is dragged by the page's drag areas: the page says when a
+        // press landed on one (`windowDrag`), and the press itself is kept here to start the drag with.
+        if pressMonitor == nil {
+            pressMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] e in
+                if e.window === self?.window { self?.lastPress = e }
+                return e
+            }
+        }
         win.center()
         win.setFrameAutosaveName("GoobBarSettings")
         window = win; web = w
@@ -251,6 +261,12 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
         let id = m["id"] as? String ?? ""
         switch type {
         case "ready": loaded = true
+        case "windowDrag":
+            // only while the button is still down, and only with a press made in this window a moment ago
+            if let e = lastPress, NSEvent.pressedMouseButtons & 1 == 1, ProcessInfo.processInfo.systemUptime - e.timestamp < 1 {
+                window?.performDrag(with: e)
+            }
+        case "windowZoom": window?.zoom(nil)
         case "background": if let v = m["value"] as? String, ["wallpaper", "black", "artwork"].contains(v) { ConfigStore.shared.c.background = v }
         case "stripButton":
             if let b = m["id"] as? String, SystemStrip.order.contains(b), let v = m["value"] as? String, ["bar", "more", "off"].contains(v) { ConfigStore.shared.c.strip[b] = v }

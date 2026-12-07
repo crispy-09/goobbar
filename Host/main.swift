@@ -673,7 +673,11 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
         if !cfg.showMenuBarIcon { if let s = statusItem { NSStatusBar.system.removeStatusItem(s) }; statusItem = nil; return }
         guard statusItem == nil else { return }
         let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        s.button?.image = NSImage(systemSymbolName: "g.circle", accessibilityDescription: "GoobBar")
+        // GoobBar's own mark (the bar with a :3, GoobKit's tools/icons/make.py); the symbol if it is missing
+        let mark = Bundle.main.url(forResource: "MenuBarIcon", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+        mark?.size = NSSize(width: 18, height: 18)
+        mark?.accessibilityDescription = "GoobBar"
+        s.button?.image = mark ?? NSImage(systemSymbolName: "g.circle", accessibilityDescription: "GoobBar")
         s.button?.image?.isTemplate = true
         let m = NSMenu(); m.delegate = self
         s.menu = m

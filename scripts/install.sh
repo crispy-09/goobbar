@@ -239,4 +239,9 @@ fi
 note ""
 note "Open it from Finder or with: open \"$DEST\""
 note "Its settings: the \"g\" in the menu bar → Settings… (turn on Open at Login there to start it with your Mac)."
-note "To update later: scripts/update.sh. To remove: scripts/install.sh --uninstall$( [ -z "$DEST_SET" ] || printf ' (with the same --%s)' "$DEST_SET")"
+case "$DEST_SET" in
+  system) again=" --system" ;;
+  prefix) again=" --prefix \"$DEST_DIR\"" ;;
+  *) if [ "$DEST_DIR" = "$HOME/Applications" ]; then again=""; else again=" --saved"; fi ;;
+esac
+note "To update later: scripts/update.sh. To remove: scripts/install.sh --uninstall$again"

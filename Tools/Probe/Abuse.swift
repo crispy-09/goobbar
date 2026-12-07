@@ -51,6 +51,7 @@ func runAbuse(_ c: String) {
             case "takeover": takeoverAbuse(a)
             case "ask": askAbuse(a)
             case "toast": toastAbuse(a)
+            case "commands": commandsAbuse(a)
             case "bgclear":
                 // takes back the bar's background, which another plugin (the media plugin's cover) set
                 let r = a.ask(["type": "background", "imageId": NSNull()])
@@ -61,6 +62,29 @@ func runAbuse(_ c: String) {
         }
     }
     RunLoop.main.run()
+}
+
+// MARK: commands to a source
+
+/// `abuse commands` (needs `topic:media:command`, with the test source running): only the contract's playback
+/// requests reach a source; `show` and `playItems` only from GoobBar's own plugins; `devices`, `hello` and made-up
+/// requests from nobody.
+private func commandsAbuse(_ a: Asker) {
+    let first = Trust.own?.identifier == "dev.goob.bar.visualizer"
+    func send(_ msg: JSON) -> JSON { a.ask(["type": "topicRequest", "topic": "media", "to": "dev.goob.testsource", "msg": msg], timeout: 8) }
+    func refused(_ r: JSON) -> Bool { r.str("type") == "error" && r.str("code") == "denied" }
+    func passed(_ r: JSON) -> Bool { r.str("type") == "topicReply" }
+    check(passed(send(["type": "getState"])), "getState reaches the source")
+    for t in ["devices", "hello", "subscribe", "ping", "madeUpRequest"] {
+        check(refused(send(["type": t, "devices": []])), "\(t) is refused by the host, never sent to the source")
+    }
+    if first {
+        check(passed(send(["type": "show", "toggle": true])), "show reaches the source from GoobBar's own plugin")
+        check(passed(send(["type": "show", "toggle": true])), "and show again (the window back as it was)")
+    } else {
+        check(refused(send(["type": "show"])), "show is refused for a third-party plugin")
+        check(refused(send(["type": "playItems", "items": [["title": "x"]], "start": 0, "position": 0, "paused": true])), "playItems is refused for a third-party plugin")
+    }
 }
 
 // MARK: fast path

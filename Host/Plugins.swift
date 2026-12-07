@@ -166,7 +166,12 @@ final class PluginSession {
             }
             guard grants.contains("topic:\(topic):command") else { error(m, "denied", "Not allowed to send commands on \(capped(topic, 32))"); return }
             guard topic == "media" else { error(m, "unsupported", "No topic \(capped(topic, 32))"); return }
-            guard !["hello", "subscribe", "ping"].contains(msg.str("type") ?? "") else { error(m, "invalid", "That is the host's to send"); return }
+            // only the contract's playback requests pass (an allowlist, docs/plugin-protocol.md, "The media topic"):
+            // `show`, `playItems`, `devices` and anything unknown never reach a source from another developer's plugin
+            let kind = msg.str("type") ?? ""
+            guard (isFirstParty(pluginId) ? Self.mediaRequestsFirstParty : Self.mediaRequests).contains(kind) else {
+                error(m, "denied", "\(capped(kind, 32)) can't be sent to a source"); return
+            }
             guard topicRequestsWaiting < Limits.topicRequestsInFlight else { error(m, "busy", "Too many requests waiting"); return }
             let now = Date(), dt = now.timeIntervalSince(budgetAt); budgetAt = now
             requestTokens = min(Limits.topicRequestBurst, requestTokens + dt * Limits.topicRequestsPerSecond)
@@ -488,6 +493,16 @@ final class PluginSession {
         guard let app = NSApp.delegate as? App else { return false }
         return app.presented && !app.screensAsleep
     }
+
+    /// The media source contract's requests a plugin with "Control playback" (`topic:media:command`) may send a
+    /// source: playback, the queue and its edits, like, volume, speed, and reading state, queue and artwork.
+    static let mediaRequests: Set<String> = [
+        "play", "pause", "togglePlay", "next", "previous", "seek", "setShuffle", "setRepeat", "setVolume", "setRate",
+        "setLiked", "playQueueItem", "moveQueueItem", "removeQueueItem", "clearQueue", "getState", "getQueue", "getArtwork",
+    ]
+    /// GoobBar's own plugins may also bring the source's window forward (`show`, the Library button) and hand music
+    /// over (`playItems`). `hello`, `subscribe`, `ping`, `devices` and anything else are the host's or nobody's.
+    static let mediaRequestsFirstParty = mediaRequests.union(["show", "playItems"])
 
     /// Who this plugin is, from its signature (never its own `hello` name): for the takeover guard, toasts and
     /// questions. A third-party plugin is its signer's mark first, then its signed identifier (TrustName).

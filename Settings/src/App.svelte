@@ -1,5 +1,6 @@
 <!-- GoobBar's settings window: General and Music Sources, then a Plugins heading with the list of every plugin and
-     a page per plugin (its status, switches, settings, permissions, place on the bar). -->
+     a page per plugin (its status, switches, settings, permissions, place on the bar). GoobKit's framed window: the
+     sidebar sits on the frame under the traffic lights, the page in the outlined card. -->
 <script>
   import { AppWindow, Sidebar, SidebarItem } from '@goobkit/ui'
   import Settings from '@lucide/svelte/icons/settings'

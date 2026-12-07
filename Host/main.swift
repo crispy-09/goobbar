@@ -461,6 +461,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NSMenuDele
             for s in PluginHost.shared.sessions where s.greeted { s.conn.send(t.json) }
             SettingsWindow.shared.push()
         }
+        ThemeWatcher.shared.pageChanged = { SettingsWindow.shared.push() }
         ThemeWatcher.shared.start()
 
         NotificationCenter.default.addObserver(forName: ConfigStore.changed, object: nil, queue: .main) { [weak self] _ in

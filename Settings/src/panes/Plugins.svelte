@@ -16,7 +16,7 @@
 
 <Pane title="Plugins">
   {#snippet actions()}
-    <Button icon={Plus} onclick={() => send({ type: 'addPlugin' })}>Add Plugin…</Button>
+    <Button variant="primary" pill icon={Plus} onclick={() => send({ type: 'addPlugin' })}>Add Plugin…</Button>
   {/snippet}
   {#if s.added}
     <Notice tone={s.added.tone} ondismiss={s.added.tone === 'info' ? undefined : () => send({ type: 'dismissAdded' })}>{s.added.text}</Notice>

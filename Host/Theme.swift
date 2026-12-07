@@ -26,6 +26,8 @@ final class ThemeWatcher {
     static let shared = ThemeWatcher()
     private(set) var current = SuiteTheme()
     var changed: ((SuiteTheme) -> Void)?
+    /// The settings page's state changed without the colour moving (light or dark chosen in another Goob app).
+    var pageChanged: (() -> Void)?
     private var timer: Timer?
     private var stream: FSEventStreamRef?
     private var lastKey = ""
@@ -71,16 +73,18 @@ final class ThemeWatcher {
             guard let self else { return }
             let t = self.read(), p = self.makePageState(t)
             DispatchQueue.main.async {
+                let pageMoved = !(p as NSDictionary).isEqual(to: self.page)
                 self.page = p
-                if t != self.current { self.current = t; self.changed?(t) }
+                if t != self.current { self.current = t; self.changed?(t) } else if pageMoved { self.pageChanged?() }
             }
         }
     }
     /// For the hooks: reads at once and waits (still off the main thread's own work).
     func checkNow() {
         let (t, p) = reader.sync { let t = read(); return (t, makePageState(t)) }
+        let pageMoved = !(p as NSDictionary).isEqual(to: page)
         page = p
-        if t != current { current = t; changed?(t) }
+        if t != current { current = t; changed?(t) } else if pageMoved { pageChanged?() }
     }
 
     /// Reads one of the shared files, at most 64 KiB: opened without following a symbolic link and without

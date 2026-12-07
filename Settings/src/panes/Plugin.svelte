@@ -86,8 +86,8 @@
   {#if p.place}
     <SettingsGroup title="On the bar">
       <SettingsRow title="Position" description="{ordinal(p.place.index)} of {p.place.count}, from the left">
-        <IconButton icon={ArrowLeft} label="Move left" variant="secondary" size="sm" disabled={p.place.index === 0} onclick={msg('move', { by: -1 })} />
-        <IconButton icon={ArrowRight} label="Move right" variant="secondary" size="sm" disabled={p.place.index === p.place.count - 1} onclick={msg('move', { by: 1 })} />
+        <IconButton icon={ArrowLeft} label="Move left" variant="outlined" size="sm" disabled={p.place.index === 0} onclick={msg('move', { by: -1 })} />
+        <IconButton icon={ArrowRight} label="Move right" variant="outlined" size="sm" disabled={p.place.index === p.place.count - 1} onclick={msg('move', { by: 1 })} />
       </SettingsRow>
     </SettingsGroup>
   {/if}

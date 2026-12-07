@@ -3,3 +3,6 @@ build/
 
 # The owner's working notes for coding assistants: local only.
 CLAUDE.md
+
+# Options of the last scripts/install.sh run (may name your signing identity)
+.install-options

@@ -3,8 +3,9 @@
 #
 #   scripts/install.sh [options]
 #
-#   --sign-id ID     the code-signing identity to sign with (name or SHA-1; see `security find-identity -v -p
+#   --sign-id ID     the code-signing identity to sign with (name or SHA-1; see `security find-identity -p
 #                    codesigning`). Instead of this option you can set GOOBBAR_SIGN_ID. Required unless --adhoc.
+#                    No Apple developer account? Make your own certificate: README, "No Apple developer account?".
 #   --adhoc          sign ad hoc (no identity). GoobBar then runs but shows no plugins: see below.
 #   --system         install to /Applications/GoobBar.app instead of ~/Applications/GoobBar.app
 #   --prefix DIR     install to DIR/GoobBar.app
@@ -14,12 +15,13 @@
 #   -h, --help       this text
 #
 # Why a signing identity: GoobBar admits a plugin, and connects to a music player, only when the other program is
-# signed by the same developer team as GoobBar itself (macOS code signatures, checked on every connection). An ad
-# hoc build has no team, so it trusts nobody: it runs, with at most the host's own buttons at the right end of the
-# bar (brightness, volume, ...) and its settings window, but not even its built-in Now Playing plugin can connect,
-# no music player can, and plugins can't be added. GoobBar has been run signed with an Apple Development
-# certificate; a Developer ID one hasn't been tried. Music players (such as GoobMusic) and first-party plugins
-# connect only when built and signed with the same team.
+# signed the way GoobBar itself is (macOS code signatures, checked on every connection): by the same developer
+# team, or, with a certificate that has no Team ID (one you made yourself in Keychain Access), with that same
+# certificate. An ad hoc build has neither, so it trusts nobody: it runs, with at most the host's own buttons at
+# the right end of the bar (brightness, volume, ...) and its settings window, but not even its built-in Now Playing
+# plugin can connect, no music player can, and plugins can't be added. GoobBar has been run signed with an Apple
+# Development certificate and with a self-signed one; a Developer ID one hasn't been tried. Music players (such as
+# GoobMusic) and first-party plugins connect only when built and signed with the same team or the same certificate.
 #
 # Nothing is built over a running copy: the app is built in a temporary folder, and the install stops if the
 # GoobBar at the destination is running (quit it from its menu bar item first). Nothing is ever stopped for you.
@@ -101,7 +103,7 @@ where_data_lives() {
   note "  defaults domain dev.goob.bar.media             the Now Playing plugin's remembered source"
   note "                                                 (defaults delete dev.goob.bar.media)"
   note "  ~/Library/Group Containers/<TeamID>.dev.goob/   the suite theme and media sources' folder, shared with"
-  note "  or ~/Library/Application Support/Goob/          the other Goob apps (the second for unsigned builds)"
+  note "  or ~/Library/Application Support/Goob/          the other Goob apps (the second for builds without a Team ID)"
   note "If Open at Login was on, check System Settings → General → Login Items."
 }
 
@@ -166,9 +168,12 @@ build has no team, so it admits nothing: no Now Playing, no lyrics, no plugins; 
 brightness and volume buttons.
 
 Pass your identity with --sign-id "<name or SHA-1>" (or set GOOBBAR_SIGN_ID). To list yours:
-    security find-identity -v -p codesigning
-GoobBar has been run signed with an Apple Development certificate (Xcode → Settings → Accounts makes one);
-a Developer ID certificate hasn't been tried.
+    security find-identity -p codesigning
+(A certificate you made yourself shows there as "not trusted"; that is fine for signing.)
+GoobBar has been run signed with an Apple Development certificate (Xcode → Settings → Accounts makes one)
+and with a self-signed certificate; a Developer ID certificate hasn't been tried.
+No Apple developer account? Make your own code-signing certificate in Keychain Access and sign every Goob
+app with that same one: README.md, "No Apple developer account? Make your own signing certificate".
 To build without one anyway, knowing it will show no plugins: --adhoc
 EOF
   exit 1
@@ -198,13 +203,22 @@ fi
 BUILT="$TMP/out/GoobBar.app"
 [ -d "$BUILT" ] || { cat "$TMP/build.log" >&2; die "the build made no GoobBar.app"; }
 
+# Which trust mode the build has: team (a Team ID in its certificate), own certificate (a certificate without
+# one: it admits what is signed with the same certificate), or ad hoc (nobody).
 team=$(codesign -dv "$BUILT" 2>&1 | sed -n 's/^TeamIdentifier=//p')
-if [ "$ADHOC" != 1 ]; then
-  case "$team" in
-    [A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]) ;;
-    *) die "the identity you gave has no developer Team ID in its certificate, so GoobBar would admit no plugins. Use an Apple Development or Developer ID identity, or --adhoc. Nothing was installed." ;;
-  esac
+MODE=adhoc
+case "$team" in
+  [A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9]) MODE=team ;;
+  *) if [ -n "$(codesign -dvv "$BUILT" 2>&1 | sed -n 's/^Authority=//p')" ]; then MODE=cert; fi ;;
+esac
+if [ "$ADHOC" != 1 ] && [ "$MODE" = adhoc ]; then
+  die "the identity you gave signed without a certificate, so GoobBar would admit no plugins. Use a certificate identity (README.md, \"No Apple developer account?\"), or --adhoc. Nothing was installed."
 fi
+case "$MODE" in
+  team) note "Trust mode: team (admits plugins and music players signed by the same team)" ;;
+  cert) note "Trust mode: own certificate (admits plugins and music players signed with this same certificate; sign every Goob app with it)" ;;
+  *) note "Trust mode: ad hoc: nobody (admits no plugins and no music players)" ;;
+esac
 codesign --verify --deep --strict "$BUILT" || die "the built app's signature doesn't verify. Nothing was installed."
 
 # ---- install --------------------------------------------------------------------------------------------------
@@ -228,7 +242,11 @@ umask 077
 
 note ""
 note "Installed $DEST"
-if [ "$ADHOC" = 1 ]; then note "  signed ad hoc: no plugins, no music players (see above)"; else note "  signed by team $team"; fi
+case "$MODE" in
+  team) note "  signed by team $team" ;;
+  cert) note "  signed with your own certificate: plugins and music players signed with the same certificate connect" ;;
+  *) note "  signed ad hoc: no plugins, no music players (see above)" ;;
+esac
 other=""
 for pid in $(pgrep -x GoobBar 2>/dev/null); do other="$other $(ps -o comm= -p "$pid" 2>/dev/null)"; done
 if [ -n "$other" ]; then

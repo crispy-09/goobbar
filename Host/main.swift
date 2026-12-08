@@ -309,7 +309,12 @@ final class BarView: NSView {
         a.addAttribute(.paragraphStyle, value: p, range: NSRange(location: 0, length: a.length))
         toastLabel.attributedStringValue = a
         let h = ceil(toastLabel.intrinsicContentSize.height)
-        toastLabel.frame = NSRect(x: 8, y: ((f.height - h) / 2).rounded(), width: f.width - 16, height: h)
+        // centred on the bar itself, not on the region it covers (which ends where the strip's buttons begin, so a
+        // short toast such as "Volume 40%" sat left of the middle); kept inside the region when it is long
+        let tw = min(f.width - 16, ceil(a.size().width) + 4)
+        let cx = content.bounds.midX - f.minX
+        let tx = max(8, min(f.width - 8 - tw, cx - tw / 2))
+        toastLabel.frame = NSRect(x: tx.rounded(), y: ((f.height - h) / 2).rounded(), width: tw, height: h)
         NSAnimationContext.runAnimationGroup { c in
             c.duration = 0.2
             toastView.animator().alphaValue = 1

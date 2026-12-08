@@ -12,6 +12,8 @@ GoobBar takes over the MacBook Pro's Touch Bar and shows plugins on it: separate
 
 ## Install
 
+To install it with the other Goob apps in one go (it asks which apps you want, gets the build tools it needs, and cleans up after itself), run `curl -fsSL https://raw.githubusercontent.com/crispy-09/goobkit/master/scripts/setup.sh | sh`; it asks for your signing identity.
+
 **The short way: one command that builds and installs, and updates when you run it again.**
 
 ```sh

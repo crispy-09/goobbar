@@ -76,8 +76,8 @@ final class BarView: NSView {
         strip.bar = self
         content.addSubview(strip)
         toastView.wantsLayer = true
-        toastView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor     // a frosted capsule, like a pill group
-        toastView.layer?.cornerRadius = 7
+        // nothing of its own behind the text: the bar's background stays as it is, and what the toast covers fades out
+        toastView.layer?.backgroundColor = NSColor.clear.cgColor
         toastView.alphaValue = 0
         toastView.isHidden = true
         toastLabel.lineBreakMode = .byTruncatingTail

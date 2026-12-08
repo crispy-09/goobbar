@@ -10,12 +10,18 @@
 #   RELEASE=1 ./build.sh          → GoobBar.app only (never any tool; with GOOBBAR_TEST_TOOLS=1 it refuses)
 #   GOOBBAR_SETTINGS_PAGE=committed  → use the committed Settings/settings.html instead of rebuilding it
 # The output goes only to out-dir (default build/): build another copy elsewhere rather than over a running one.
-# Signing: GOOBBAR_SIGN_ID names a code-signing identity (SHA-1 or name). Without one everything is signed ad hoc,
-# and ad hoc builds check nobody, so they connect to nothing (by design: see docs/plugin-protocol.md, "Trust").
-# All three programs get the App Group entitlement `<TeamID>.dev.goob` (the media sources' runtime folder); the
-# Team ID is read from the identity's certificate at build time and never written into the repository.
-# The same Team ID is pinned into the plugin SDK (out-dir/GoobBarPin.swift, compiled with every SDK plugin): a
-# plugin checks the host against it, whatever its own signature.
+# Signing: GOOBBAR_SIGN_ID names a code-signing identity (SHA-1 or name). What it is decides the trust mode, printed
+# in one line (docs/plugin-protocol.md, "Trust"):
+#   team             the certificate carries an Apple developer Team ID (Apple Development, Developer ID): the
+#                    programs get the App Group entitlement `<TeamID>.dev.goob` (the media sources' runtime folder);
+#   own certificate  a certificate without a Team ID, such as one made in Keychain Access (README, "No Apple
+#                    developer account?"): the programs trust what is signed with that same certificate, and get no
+#                    entitlement (an App Group needs a Team ID);
+#   ad hoc: nobody   no identity: everything is signed ad hoc, and ad hoc builds check nobody, so they connect to
+#                    nothing (by design).
+# The Team ID, or the certificate's SHA-1, is read from the identity at build time and never written into the
+# repository. It is pinned into the plugin SDK (out-dir/GoobBarPin.swift, compiled with every SDK plugin): a plugin
+# checks the host against it, whatever its own signature.
 # RELEASE=1 leaves the test source out of the host's list of known sources and the debug hooks out of the host,
 # and builds no tools (no test source, no probes).
 set -euo pipefail
@@ -31,26 +37,36 @@ HOSTFLAGS=()
 [[ "${RELEASE:-0}" == 1 ]] || HOSTFLAGS=(-D GOOB_TEST_SOURCE -D GOOB_DEBUG_HOOKS)
 SHARED=(Shared/*.swift)
 
-# the Team ID of the signing identity: sign a scratch copy of a tiny program once and read it back
-TEAM=""
+# the Team ID, or else the certificate, of the signing identity: sign a scratch copy of a tiny program once and
+# read it back
+TEAM=""; CERT=""
 if [[ "$SIGN" != "-" ]]; then
   TMP=$(mktemp -d)
   echo 'print(0)' > "$TMP/p.swift"
   swiftc "$TMP/p.swift" -o "$TMP/probe" 2>/dev/null
   codesign --force -s "$SIGN" "$TMP/probe" 2>/dev/null || {
-    rm -rf "$TMP"; echo "can't sign with GOOBBAR_SIGN_ID's identity: not found in your keychain, or not usable for code signing (security find-identity -v -p codesigning)" >&2; exit 1 }
+    rm -rf "$TMP"; echo "can't sign with GOOBBAR_SIGN_ID's identity: not found in your keychain, or not usable for code signing (security find-identity -p codesigning lists them; a certificate you made yourself shows there as not trusted, which is fine)" >&2; exit 1 }
   TEAM=$(codesign -dv "$TMP/probe" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+  if [[ ! "$TEAM" =~ ^[A-Z0-9]{10}$ ]]; then
+    TEAM=""
+    # no Team ID: the SHA-1 of the leaf certificate it was signed with (nothing: not a certificate identity)
+    (cd "$TMP" && codesign -d --extract-certificates=cert "$TMP/probe" >/dev/null 2>&1) || true
+    [[ -f "$TMP/cert0" ]] && CERT=$(shasum -a 1 "$TMP/cert0" | cut -c1-40)
+    [[ "$CERT" =~ ^[0-9a-f]{40}$ ]] || CERT=""
+  fi
   rm -rf "$TMP"
-  [[ "$TEAM" =~ ^[A-Z0-9]{10}$ ]] || { echo "warning: no Team ID in that identity's certificate; nothing will connect" >&2; TEAM="" }
+  [[ -n "$TEAM$CERT" ]] || { echo "GOOBBAR_SIGN_ID's identity signed without a certificate; use a certificate identity (README, \"No Apple developer account?\")" >&2; exit 1 }
 fi
+if [[ -n "$TEAM" ]]; then echo "trust mode: team (admits plugins and sources signed by the same team)"
+elif [[ -n "$CERT" ]]; then echo "trust mode: own certificate (admits plugins and sources signed with this same certificate; no Apple team)"
+else echo "trust mode: ad hoc: nobody (admits no plugin and no source, not even its own Now Playing)"; fi
 PIN="$OUT/GoobBarPin.swift"
-if [[ -n "$TEAM" ]]; then
-  echo "// Written by build.sh: the Team ID GoobBar is signed with, pinned into the plugin SDK.
-let goobBarHostTeam: String? = \"$TEAM\"" > "$PIN"
-else
-  echo "// Written by build.sh: no Team ID (ad hoc build), so SDK plugins trust no host.
-let goobBarHostTeam: String? = nil" > "$PIN"
-fi
+{
+  echo "// Written by build.sh: how GoobBar is signed, pinned into the plugin SDK (a Team ID, or the SHA-1 of a"
+  echo "// certificate without one; neither: an ad hoc build, so SDK plugins trust no host)."
+  if [[ -n "$TEAM" ]]; then echo "let goobBarHostTeam: String? = \"$TEAM\""; else echo "let goobBarHostTeam: String? = nil"; fi
+  if [[ -n "$CERT" ]]; then echo "let goobBarHostCertificate: String? = \"$CERT\""; else echo "let goobBarHostCertificate: String? = nil"; fi
+} > "$PIN"
 
 APP="$OUT/GoobBar.app"
 NEW="$OUT/GoobBar.building.app"

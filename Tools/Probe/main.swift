@@ -1,11 +1,11 @@
 // GoobProbe: a test plugin for GoobBar. A development tool, never shipped. Two uses:
 //
-//   GoobProbe trust [--pin TEAMID]
+//   GoobProbe trust [--pin TEAMID | --pin-cert SHA1]
 //     A well-behaved plugin written with the Swift SDK, for the third-party path: it prints what the host tells
 //     it (refused and why, welcome and its grants, grant changes), draws "probe" in a small region, and once it
 //     has `toast` or `topic:media` uses them. Build it ad hoc (build.sh does: build/GoobProbe, identifier
 //     dev.goob.probe) to play a plugin from another developer. --pin sets the Team ID the host must have, as a
-//     fork of GoobBar would (a wrong one: the probe never connects).
+//     fork of GoobBar would (a wrong one: the probe never connects); --pin-cert the certificate's SHA-1 instead.
 //
 //   GoobProbe banner [normal|high] [seconds] [ask]
 //     A plugin without a region that takes the whole bar over for [seconds] (as a notification banner would),
@@ -16,6 +16,10 @@
 //     a fast-path buffer truncated, lied about and rewritten during the copy, plus a frame flood; descriptors
 //     flooded with SCM_RIGHTS; a takeover held for ever, at high priority, and after it ended; questions asked
 //     over and over.
+//
+//   GoobProbe signer
+//     The trust mode tests (Tools/Probe/Signer.swift): requirement strings and mode selection, PASS/FAIL per line;
+//     then this copy's own trust mode and the runtime folder it would use.
 //
 //   GoobProbe leave
 //     A region whose item `x` is dropped (on a tap on `y`) while `y` glides into its place: for the check that a
@@ -73,7 +77,8 @@ func runTrust() {
                    "options": [["value": "ladybug", "title": "Ladybug"], ["value": "star", "title": "Star"]]]]
     p.onSettings = { v in say("settings: \(v.keys.sorted().map { "\($0)=\(v[$0]!)" }.joined(separator: " "))") }
     if let i = args.firstIndex(of: "--pin"), i + 1 < args.count { GoobBarPlugin.hostTeam = args[i + 1] }   // as a fork would
-    say("own signature: identifier \(Trust.own?.identifier ?? "?") team \(Trust.own?.team ?? "none (ad hoc)")")
+    if let i = args.firstIndex(of: "--pin-cert"), i + 1 < args.count { GoobBarPlugin.hostTeam = nil; GoobBarPlugin.hostCertificate = args[i + 1] }
+    say("own signature: identifier \(Trust.own?.identifier ?? "?") team \(Trust.own?.team ?? "none") trust mode \(Trust.signer.mode)")
     say("host requirement: \(GoobBarPlugin.hostRequirement ?? "none: no host is trusted")")
     func use(_ g: Set<String>) {
         p.render([["kind": "symbol", "id": "s", "name": "ladybug", "size": 14],
@@ -412,6 +417,8 @@ if mode == "trust" {
 } else if mode == "connflood" {
     connFlood(seconds: args.count > 2 ? Double(args[2]) ?? 10 : 10, rate: args.count > 3 ? Double(args[3]) : nil)
     exit(0)
+} else if mode == "signer" {
+    runSignerTests()
 } else if mode == "consumer" {
     runConsumer(args.count > 2 ? args[2] : "queue")
 } else if mode == "hostile" {
@@ -426,6 +433,6 @@ if mode == "trust" {
         }
     }
 } else {
-    print("GoobProbe trust | hostile <case> [seconds] | consumer <case>"); exit(2)
+    print("GoobProbe trust | signer | hostile <case> [seconds] | consumer <case>"); exit(2)
 }
 RunLoop.main.run()

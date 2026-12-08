@@ -33,7 +33,8 @@ final class ThemeWatcher {
     private var lastKey = ""
 
     /// The config folder: GOOB_CONFIG_DIR (an absolute path, development builds only: a release build ignores it), the
-    /// App Group container's `config/`, or for an ad hoc build `~/Library/Application Support/Goob/config/`. Not
+    /// App Group container's `config/`, or for a build without a Team ID (ad hoc, or signed with the builder's own
+    /// certificate) `~/Library/Application Support/Goob/config/`. Not
     /// created: a reader doesn't create it.
     static var folder: URL? {
         #if GOOB_DEBUG_HOOKS

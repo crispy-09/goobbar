@@ -1,12 +1,15 @@
 // GoobBarPlugin.swift: the Swift side of GoobBar's plugin protocol (docs/plugin-protocol.md), for plugins written
 // in Swift. Compile it together with Shared/Lines.swift, Shared/Trust.swift and the host pin, GoobBarPin.swift
-// (`let goobBarHostTeam: String? = "<Team ID>"`: build.sh writes it into build/ from the identity the host is
-// signed with). A plugin in another language speaks the same JSON lines itself.
+// (`let goobBarHostTeam: String? = "<Team ID>"` and `let goobBarHostCertificate: String? = "<SHA-1>"`, one of them
+// set: build.sh writes it into build/ from the identity the host is signed with). A plugin in another language
+// speaks the same JSON lines itself.
 //
 // Before a single message is sent the plugin checks that the socket's listener is GoobBar: code signed as
-// `dev.goob.bar` by the pinned team (`hostRequirement`). That check doesn't depend on the plugin's own signature,
-// so it works the same for a plugin of another developer or an ad hoc build. A fork of GoobBar sets
-// `GoobBarPlugin.hostTeam` (or, for a host with another identifier, `hostRequirementOverride`) before `start()`.
+// `dev.goob.bar` by the pinned team, or, for a GoobBar signed with a certificate without a Team ID (the builder's
+// own), with exactly the pinned certificate (`hostRequirement`). That check doesn't depend on the plugin's own
+// signature, so it works the same for a plugin of another developer or an ad hoc build. A fork of GoobBar sets
+// `GoobBarPlugin.hostTeam` or `hostCertificate` (or, for a host with another identifier, `hostRequirementOverride`)
+// before `start()`.
 //
 //   let p = GoobBarPlugin(id: "dev.example.clock", name: "Clock", version: "1.0")
 //   p.region = ["min": 80, "ideal": 120, "max": 160, "priority": 20]
@@ -62,15 +65,20 @@ final class GoobBarPlugin {
     let launchedByHost = ProcessInfo.processInfo.environment["GOOBBAR_SOCKET"] != nil
 
     static let hostId = "dev.goob.bar"
-    /// The Team ID GoobBar is signed with. Nil: no host is trusted, and the plugin never connects.
+    /// The Team ID GoobBar is signed with. Nil (and no `hostCertificate`): no host is trusted, and the plugin never
+    /// connects.
     static var hostTeam: String? = goobBarHostTeam
-    /// A whole requirement instead of the one built from `hostId` and `hostTeam`.
+    /// For a GoobBar signed with a certificate that has no Team ID: the SHA-1 of that certificate (lowercase hex).
+    /// Used only when `hostTeam` is nil.
+    static var hostCertificate: String? = goobBarHostCertificate
+    /// A whole requirement instead of the one built from `hostId` and `hostTeam` or `hostCertificate`.
     static var hostRequirementOverride: String?
     /// What the host's running code must satisfy.
     static var hostRequirement: String? {
         if let o = hostRequirementOverride { return o }
-        guard let t = hostTeam, t.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil else { return nil }
-        return "anchor apple generic and identifier \"\(hostId)\" and certificate leaf[subject.OU] = \"\(t)\""
+        if let t = hostTeam { return Trust.Signer.team(t).requirement(hostId) }
+        if let c = hostCertificate { return Trust.Signer.certificate(c).requirement(hostId) }
+        return nil
     }
     private var retryDelay = 3.0
     /// Started by the host: failed attempts in a row (a host that is busy, or refusing connections for a moment,
@@ -95,7 +103,7 @@ final class GoobBarPlugin {
                 if let req = Self.hostRequirement, Trust.peer(of: fd, satisfies: req) { c = LineConnection(fd: fd); c?.receivesFds = true }
                 else {
                     close(fd)
-                    FileHandle.standardError.write("GoobBarPlugin: the listener isn't GoobBar signed by the pinned team\n".data(using: .utf8)!)
+                    FileHandle.standardError.write("GoobBarPlugin: the listener isn't GoobBar signed as pinned\n".data(using: .utf8)!)
                 }
             }
             DispatchQueue.main.async { [weak self] in

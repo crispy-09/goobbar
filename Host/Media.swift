@@ -4,7 +4,7 @@
 // Discovery is a rescan of the Goob runtime folder every 2 s (the contract allows that instead of FSEvents). A
 // descriptor counts only when it follows the contract to the letter: named `<key>.json` after its id's key, socket
 // `<key>.sock`, `protocols` a list, a valid id that is known (equal to or below an identifier on `sourceApps`).
-// Trust: same user (check 1); the source's running code is one of `sourceApps`, signed by the host's own team
+// Trust: same user (check 1); the source's running code is one of `sourceApps`, signed the way the host is (its team, or its own certificate)
 // (check 2); at `welcome`, the source calls itself by its descriptor's id, and that id is its signing identifier or
 // below it (check 3).
 // Everything a source sends is cleaned (SourceCleaner, Limits.swift) before it is kept or passed on.

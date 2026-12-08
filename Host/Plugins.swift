@@ -516,6 +516,11 @@ final class PluginSession {
             }
         }
         if let t = identity.team { return TrustName(mark: "Team \(t)", shortMark: t, name: pluginId) }
+        // signed with a certificate without a Team ID: whose it is, but never only the name its maker gave it
+        if let sig = signature, let c = sig.certificate {
+            if case .certificate(let mine) = Trust.signer, mine == c { return TrustName(mark: "Your certificate", shortMark: "Yours", name: pluginId) }
+            return TrustName(mark: "Self-signed \(c.prefix(8).uppercased())", shortMark: "Self-signed", name: pluginId)
+        }
         return TrustName(mark: "Not signed by a developer", shortMark: "Unsigned", name: pluginId)
     }
 
@@ -533,12 +538,19 @@ final class PluginSession {
 /// `denied` and closes, so the plugin can tell the user; the host lists it under "Other plugins".
 struct RefusedPlugin {
     let identifier: String; let team: String?; let developer: String?; let requirement: String?; let at: Date
+    /// The leaf certificate's SHA-1 (nil: ad hoc), and whether it was issued through Apple.
+    var certificate: String? = nil
+    var appleIssued = false
     /// Found in the Plugins folder (kept while it is there), rather than having connected by itself (expires).
     var installed = false
-    /// Who signed it, from the certificate: what the user is shown first, never the plugin's own name for itself.
-    var signer: String {
-        if let developer { return team.map { "\(developer) (\($0))" } ?? developer }
-        return team.map { "Team \($0)" } ?? "Not signed by a developer"
+    /// Who signed it, from the certificate: what the user is shown first, never the plugin's own name for itself,
+    /// and a developer's name only when Apple issued the certificate (a self-signed one names whoever its maker
+    /// typed, so it is shown as self-signed, and as this GoobBar's own certificate only when it is).
+    var signer: String { Trust.signerText(team: team, developer: developer, certificate: certificate, appleIssued: appleIssued) }
+
+    init(identifier: String, signature d: Trust.Description?, requirement: String?, at: Date = Date()) {
+        self.identifier = identifier; team = d?.team; developer = d?.developer; self.requirement = requirement; self.at = at
+        certificate = d?.certificate; appleIssued = d?.appleIssued ?? false
     }
 }
 
@@ -646,7 +658,7 @@ final class PluginHost {
             // recorded (and, unless denied, listed for approval): signed code with a proper id that isn't posing as a
             // first-party plugin and isn't Apple's own (an interpreter: allowing it would allow every script)
             if Trust.strict, d != nil, !apple, Trust.listableId(id), !firstPartyPlugins.contains(id) {
-                self.list(RefusedPlugin(identifier: id, team: d?.team, developer: d?.developer, requirement: d?.requirement, at: Date()))
+                self.list(RefusedPlugin(identifier: id, signature: d, requirement: d?.requirement))
             }
             let message = !Trust.strict ? "This copy of GoobBar isn't signed by a developer, so it admits no plugins"
                 : isDenied ? "You turned this plugin down in GoobBar's settings"
@@ -764,7 +776,7 @@ final class PluginHost {
     func noteInstalled(_ e: Launcher.Entry) {
         guard Trust.strict, refused[e.id] == nil, !firstPartyPlugins.contains(e.id), Trust.listableId(e.id),
               let d = Trust.describe(at: e.bundle), d.identifier == e.id, !Trust.file(at: e.bundle, satisfies: "anchor apple") else { return }
-        var r = RefusedPlugin(identifier: e.id, team: d.team, developer: d.developer, requirement: d.requirement, at: Date())
+        var r = RefusedPlugin(identifier: e.id, signature: d, requirement: d.requirement)
         r.installed = true
         list(r)
     }
@@ -807,7 +819,7 @@ final class PluginHost {
         ConfigStore.shared.c = c
         Launcher.shared.stop(id)
         disconnect(id)
-        refused[id] = RefusedPlugin(identifier: id, team: sig?.team, developer: sig?.developer, requirement: req, at: Date())
+        refused[id] = RefusedPlugin(identifier: id, signature: sig, requirement: req)
         changed?()
     }
 

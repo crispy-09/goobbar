@@ -133,7 +133,7 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
         let mod = (try? u.appendingPathComponent("Contents/MacOS").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
         if let c = signerCache[u.path], c.0 == mod { return c.1 }
         guard let d = Trust.describe(at: u) else { return nil }
-        let text = RefusedPlugin(identifier: d.identifier ?? "", team: d.team, developer: d.developer, requirement: nil, at: Date()).signer
+        let text = d.signer
         signerCache[u.path] = (mod, text)
         return text
     }
@@ -177,7 +177,7 @@ final class SettingsWindow: NSObject, WKScriptMessageHandler, NSWindowDelegate, 
             var signer: String
             if first { signer = entry?.bundled == true ? "Goob, built in" : "Goob" }
             else if let r = waitingRec ?? PluginHost.shared.refused[id] { signer = r.signer }
-            else if let sig = sess?.signature { signer = RefusedPlugin(identifier: id, team: sig.team, developer: sig.developer, requirement: nil, at: Date()).signer }
+            else if let sig = sess?.signature { signer = sig.signer }
             else if let e = entry, let t = signerOf(e.bundle) { signer = t }
             else { signer = "Unknown developer" }
             let have = grantsFor(id)
